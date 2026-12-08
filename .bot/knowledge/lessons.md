@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-28 -->
+<!-- distilled-through: 2026-12-08 -->
 
 ## Scala client [lang=scala]
 - L-0006 (1×, #962): Never place a retry/backoff sleep inside a synchronized method or block: the thread holds the object monitor for the whole sleep (up to the max retry duration) and starves every other caller.
@@ -27,6 +27,7 @@
 ## CI / bot
 - L-0012 (1×, #1048): Before executing agent- or issue-authored code, unset every sensitive token (model, git/GitHub, and cloud) or sandbox it credential-less; scrubbing only cloud credentials still allows token exfiltration via prompt injection.
 - L-0019 (1×, #1064): When renaming a bot identity used in self-reply guards or allow/deny login sets, accept both the old and new logins during the migration window; drop the old one only after the App/secrets cutover is confirmed, or old-bot comments stop being filtered and can trigger bot loops.
+- L-0023 (1×, #1067): Set every bot self-reply guard and login allowlist to the exact login the App actually posts under, verified against a real posted comment (not the App display name or PR text); a one-token divergence like review vs reviewer silently defeats the guard and can re-trigger runs.
 
 ## Python tests [phase=cover; lang=python]
 - L-0022 (1×, #1035): Assert against full literal expected strings and the actual outgoing request, never a value reconstructed by the production code path or read back from the same state the code copies from, since such assertions are tautologically true.
