@@ -15,7 +15,8 @@ VENV=/opt/e2e-venv
 PROFILE=$E2E/profile.share
 
 as_agent() {
-  sudo -u "$AGENT" -H env -i PATH="$VENV/bin:/usr/bin:/bin" HOME="$AGENT_HOME" LANG=C.UTF-8 \
+  # Start in the agent's own copy: it can't enter the runner's workspace.
+  sudo -u "$AGENT" -H env -i -C "$WORK" PATH="$VENV/bin:/usr/bin:/bin" HOME="$AGENT_HOME" LANG=C.UTF-8 \
     DELTA_SHARING_TEST_PROFILE="$PROFILE" PYTHONPATH="$WORK/python" "$@"
 }
 
