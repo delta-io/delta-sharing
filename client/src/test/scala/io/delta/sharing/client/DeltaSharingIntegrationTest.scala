@@ -24,8 +24,9 @@ import org.scalatest.BeforeAndAfterAll
 
 trait DeltaSharingIntegrationTest extends SparkFunSuite with BeforeAndAfterAll {
 
-  // Set to the recipient profile of a test server that is already running: integration
-  // tests then use it instead of starting their own server, and need no cloud credentials.
+  // Set to the absolute path of the recipient profile of a test server that is already
+  // running: integration tests then use it instead of starting their own server, and
+  // need no cloud credentials.
   val externalProfileFile: Option[File] =
     sys.env.get("DELTA_SHARING_TEST_PROFILE").filter(_.nonEmpty).map(new File(_))
 
@@ -44,7 +45,8 @@ trait DeltaSharingIntegrationTest extends SparkFunSuite with BeforeAndAfterAll {
     super.beforeAll()
     externalProfileFile match {
       case Some(profile) =>
-        require(profile.isFile, s"DELTA_SHARING_TEST_PROFILE does not name a file: $profile")
+        require(profile.isAbsolute && profile.isFile,
+          s"DELTA_SHARING_TEST_PROFILE must be an absolute path to a file: $profile")
         testProfileFile = profile
       case None if shouldRunIntegrationTest =>
         serverHandle = TestDeltaSharingServerProcess.start()

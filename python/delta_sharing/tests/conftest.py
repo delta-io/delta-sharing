@@ -26,8 +26,9 @@ from delta_sharing.delta_sharing import SharingClient
 from delta_sharing.protocol import DeltaSharingProfile
 from delta_sharing.rest_client import DataSharingRestClient
 
-# Set to the recipient profile of a test server that is already running: integration tests
-# then use it instead of starting their own server, and need no cloud credentials.
+# Set to the absolute path of the recipient profile of a test server that is already
+# running: integration tests then use it instead of starting their own server, and
+# need no cloud credentials.
 EXTERNAL_PROFILE = os.environ.get("DELTA_SHARING_TEST_PROFILE", "")
 ENABLE_INTEGRATION = len(EXTERNAL_PROFILE) > 0 or len(os.environ.get("AWS_ACCESS_KEY_ID", "")) > 0
 SKIP_MESSAGE = "The integration tests are disabled."
@@ -68,8 +69,10 @@ def test_server(tmp_path_factory: TempPathFactory) -> Iterator[None]:
     try:
         if EXTERNAL_PROFILE:
             external = Path(EXTERNAL_PROFILE)
-            if not external.is_file():
-                raise RuntimeError(f"DELTA_SHARING_TEST_PROFILE does not name a file: {external}")
+            if not (external.is_absolute() and external.is_file()):
+                raise RuntimeError(
+                    f"DELTA_SHARING_TEST_PROFILE must be an absolute path to a file: {external}"
+                )
             _integration_profile_path = external
         elif ENABLE_INTEGRATION:
             basetemp = tmp_path_factory.getbasetemp()
