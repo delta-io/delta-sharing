@@ -3,7 +3,7 @@
 #   start-server   runner user, cloud keys in env: start the OpenSharing test server
 #   make-agent     create an unprivileged user and give it a copy of the checkout
 #   probe          as the agent: confirm the isolation from the server user
-#   red | green    as the agent: run the #745 reproduction (green applies the fix first)
+#   red | green    as the agent: a real E2E test fails with a simulated bug, passes without it
 set -euo pipefail
 
 E2E=/tmp/e2e                     # world-readable: profile only
@@ -80,20 +80,25 @@ case "${1:?step}" in
     exit "$fail" ;;
 
   red|green)
-    [[ $1 == green ]] && as_agent python "$WORK/.github/smoke/fix_745.py" "$WORK"
+    # red: the checkout has a (simulated) bug; green: the bug is gone.
+    if [[ $1 == red ]]; then
+      as_agent python "$WORK/.github/smoke/inject_regression.py" "$WORK"
+    else
+      as_agent git -C "$WORK" checkout -- python/delta_sharing/reader.py
+    fi
     set +e
-    as_agent python -m pytest -p no:cacheprovider -q -rA "$WORK/.github/smoke/test_ntz_parquet.py" \
+    as_agent python -m pytest -p no:cacheprovider -q -rA "$WORK/.github/smoke/test_table1.py" \
       | tee "$RUNNER_TEMP/$1.txt"
     rc=${PIPESTATUS[0]}
     set -e
     if [[ $1 == red ]]; then
-      (( rc == 1 )) || { echo "::error::expected the reproduction to FAIL without the fix (pytest exit $rc)"; exit 1; }
-      grep -q "Could not parse datatype: timestamp_ntz" "$RUNNER_TEMP/red.txt" \
-        && echo "RED: reproduced #745 (Could not parse datatype: timestamp_ntz)" \
-        || { echo "::error::failed, but not with the #745 error; see the output above"; exit 1; }
+      (( rc == 1 )) || { echo "::error::expected the test to FAIL with the bug (pytest exit $rc)"; exit 1; }
+      grep -q "AssertionError" "$RUNNER_TEMP/red.txt" \
+        && echo "RED: the real E2E test fails on an assertion with the bug" \
+        || { echo "::error::failed, but not on an assertion; see the output above"; exit 1; }
     else
-      (( rc == 0 )) || { echo "::error::expected the reproduction to PASS with the fix (pytest exit $rc)"; exit 1; }
-      echo "GREEN: passes with the fix"
+      (( rc == 0 )) || { echo "::error::expected the test to PASS without the bug (pytest exit $rc)"; exit 1; }
+      echo "GREEN: the real E2E test passes without the bug"
     fi ;;
 
   stop)

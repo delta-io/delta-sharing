@@ -1,4 +1,4 @@
-# TEMPORARY smoke test, not for merge: real E2E red/green for #745 with the cloud keys held
+# TEMPORARY smoke test, not for merge: real E2E red/green with the cloud keys held
 # by the test server's user and the tests run as a separate unprivileged user.
 name: Smoke - two-user E2E
 on:
@@ -38,9 +38,9 @@ jobs:
         run: .github/smoke/two-user.sh start-server
       - name: Probe - the agent user can't reach the keys
         run: .github/smoke/two-user.sh probe
-      - name: Red - #745 reproduction fails without the fix
+      - name: Red - real E2E test fails with a simulated bug
         run: .github/smoke/two-user.sh red
-      - name: Green - it passes with the fix
+      - name: Green - it passes once the bug is gone
         run: .github/smoke/two-user.sh green
       - name: Model host reachable from a hosted runner (no token sent)
         if: always()
