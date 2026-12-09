@@ -1,0 +1,65 @@
+# TEMPORARY smoke test, not for merge: real E2E red/green for #745 with the cloud keys held
+# by the test server's user and the tests run as a separate unprivileged user.
+name: Smoke - two-user E2E
+on:
+  pull_request:
+    paths:
+      - '.github/smoke/**'
+      - '.github/workflows/smoke-e2e-two-user.yml'
+permissions:
+  contents: read
+jobs:
+  hosted:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - name: Create the agent user and its environment (no keys)
+        run: .github/smoke/two-user.sh make-agent
+      - name: Build the test server (no keys)
+        run: ./build/sbt opensharingTestServer/update opensharingTestServer/compile
+      - name: Start the test server (the only step with cloud keys)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AZURE_TEST_ACCOUNT_KEY: ${{ secrets.AZURE_TEST_ACCOUNT_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+        run: .github/smoke/two-user.sh start-server
+      - name: Probe - the agent user can't reach the keys
+        run: .github/smoke/two-user.sh probe
+      - name: Red - #745 reproduction fails without the fix
+        run: .github/smoke/two-user.sh red
+      - name: Green - it passes with the fix
+        run: .github/smoke/two-user.sh green
+      - name: Model host reachable from a hosted runner (no token sent)
+        if: always()
+        env:
+          HOST: ${{ vars.BOT_DATABRICKS_HOST }}
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://$HOST/" || echo unreachable)
+          echo "model host HTTP status without a token: $code"
+      - name: Stop the test server
+        if: always()
+        run: .github/smoke/two-user.sh stop
+
+  self-hosted-check:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, delta-sharing-linux]
+    timeout-minutes: 5
+    steps:
+      - name: Can this runner create and switch users? (read-only check)
+        run: |
+          id
+          if sudo -n true 2>/dev/null; then echo "sudo: available without a password"; else echo "sudo: NOT available"; fi
+          command -v useradd || true
