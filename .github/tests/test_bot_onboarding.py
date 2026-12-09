@@ -97,7 +97,7 @@ class EventTests(unittest.TestCase):
 
     def test_bot_exception_requires_real_bot_sender(self):
         event = self.event()
-        actor = "oss-review-bot[bot]"
+        actor = "oss-reviewer-bot[bot]"
         with patch.object(context, "api", return_value={"permission": "read"}):
             self.assertFalse(context.is_maintainer(actor, event, allow_bot=True))
             event["sender"] = {"login": actor, "type": "Bot"}
@@ -316,6 +316,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("BOT_REVIEWER_ENABLED", json.dumps(self.workflows[name]))
             self.assertIn("github.event.pull_request.head.repo.fork == false", condition)
             self.assertNotIn("labels", condition)
+
+    def test_reviewer_followup_token_can_resolve_threads_and_review_stays_read_only(self):
+        def token(name):
+            steps = self.workflows[name]["jobs"]["bot"]["steps"]
+            return next(s for s in steps if s.get("id") == "app-token")["with"]
+        self.assertEqual(token("reviewer-bot-followup.yml")["permission-contents"], "write")
+        self.assertEqual(token("reviewer-bot-followup.yml")["permission-pull-requests"], "write")
+        self.assertEqual(token("reviewer-bot.yml")["permission-contents"], "read")
 
     def test_configuration_check_is_hosted_and_unprivileged(self):
         workflow = yaml.load((ROOT / ".github/workflows/bot-config-checks.yml").read_text(), Loader=yaml.BaseLoader)

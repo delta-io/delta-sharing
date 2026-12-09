@@ -13,7 +13,7 @@ jobs:
       vars.BOT_ENGINE_ENABLED == 'true'
       && github.event.pull_request.head.repo.fork == false
       && github.event.pull_request.state == 'open'
-      && github.event.comment.user.login != 'oss-review-bot[bot]'
+      && github.event.comment.user.login != 'oss-reviewer-bot[bot]'
     runs-on:
     - self-hosted
     - Linux
@@ -67,7 +67,9 @@ jobs:
         private-key: ${{ secrets.REVIEW_BOT_APP_PRIVATE_KEY }}
         owner: ${{ github.repository_owner }}
         repositories: ${{ steps.context.outputs.repository_name }}
-        permission-contents: read
+        # GitHub's resolveReviewThread mutation needs contents write for an App
+        # token; with read, every "Fixed in ..." reply fails to resolve its thread.
+        permission-contents: write
         permission-pull-requests: write
       if: steps.context.outputs.eligible == 'true'
     - name: Respond to review threads
