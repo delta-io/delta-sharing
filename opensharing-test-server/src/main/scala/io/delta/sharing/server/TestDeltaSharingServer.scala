@@ -20,6 +20,7 @@ import java.io.File
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, StandardOpenOption}
+import java.security.SecureRandom
 import java.util.{Collections, Properties}
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch}
 import java.util.concurrent.atomic.AtomicInteger
@@ -76,7 +77,13 @@ object TestDeltaSharingServer {
   private val INTERNAL_PORT = 12346
   private val UPSTREAM_TIMEOUT_MILLIS = 300000L
   private val PROTOCOL_BASE_PATH = "/delta-sharing"
-  private val PROVIDER_TOKEN = "alice-token"
+  // Generated per run and kept in this process (only the private local catalog file holds it);
+  // tests use the recipient profile, never the provider token.
+  private val PROVIDER_TOKEN = {
+    val bytes = new Array[Byte](32)
+    new SecureRandom().nextBytes(bytes)
+    bytes.map("%02x".format(_)).mkString
+  }
   private val PROVIDER_USER_ID = "catalog-alice-id"
   private val PROVIDER_USER_NAME = "alice"
   private val RECIPIENT_NAME = "integration-tests"

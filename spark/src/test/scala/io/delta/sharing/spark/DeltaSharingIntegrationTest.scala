@@ -29,7 +29,12 @@ import io.delta.sharing.client.{
 }
 
 trait DeltaSharingIntegrationTest extends SparkFunSuite with BeforeAndAfterAll {
-  def shouldRunIntegrationTest: Boolean = {
+  // Set to the recipient profile of a test server that is already running: integration
+  // tests then use it instead of starting their own server, and need no cloud credentials.
+  val externalProfileFile: Option[File] =
+    sys.env.get("DELTA_SHARING_TEST_PROFILE").filter(_.nonEmpty).map(new File(_))
+
+  def shouldRunIntegrationTest: Boolean = externalProfileFile.isDefined || {
     val requiredEnvVars = Seq(
       "AWS_ACCESS_KEY_ID",
       "AZURE_TEST_ACCOUNT_KEY",
@@ -56,9 +61,14 @@ trait DeltaSharingIntegrationTest extends SparkFunSuite with BeforeAndAfterAll {
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    if (shouldRunIntegrationTest) {
-      serverHandle = TestDeltaSharingServerProcess.start()
-      testProfileFile = serverHandle.profileFile
+    externalProfileFile match {
+      case Some(profile) =>
+        require(profile.isFile, s"DELTA_SHARING_TEST_PROFILE does not name a file: $profile")
+        testProfileFile = profile
+      case None if shouldRunIntegrationTest =>
+        serverHandle = TestDeltaSharingServerProcess.start()
+        testProfileFile = serverHandle.profileFile
+      case None =>
     }
   }
 
