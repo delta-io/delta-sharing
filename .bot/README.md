@@ -25,8 +25,10 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
 
 1. Install the existing `oss-reviewer-bot` and `oss-engineer-bot` GitHub Apps on
    `delta-io/delta-sharing`. An org owner may need to approve the installations.
-   Give reviewer contents read + pull-requests write; engineer contents, issues
-   and pull-requests write + Actions read (learning downloads author-run logs).
+   Give reviewer contents write + pull-requests write (the follow-up resolves
+   fixed review threads, which needs contents write; the review token itself
+   asks only for contents read); engineer contents, issues and pull-requests
+   write + Actions read (learning downloads author-run logs).
    Each App used to download the engine must also be installed on
    `databricks/databricks-bot-engine` with contents read.
    The engine currently recognizes a fixed reviewer login, so a differently named
