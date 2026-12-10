@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-08 -->
+<!-- distilled-through: 2026-12-10 -->
 
 ## Scala client [lang=scala]
 - L-0006 (1×, #962): Never place a retry/backoff sleep inside a synchronized method or block: the thread holds the object monitor for the whole sleep (up to the max retry duration) and starves every other caller.
@@ -31,3 +31,6 @@
 
 ## Python tests [phase=cover; lang=python]
 - L-0022 (1×, #1035): Assert against full literal expected strings and the actual outgoing request, never a value reconstructed by the production code path or read back from the same state the code copies from, since such assertions are tautologically true.
+
+## Integration tests [phase=cover]
+- L-0024 (1×, #1072): Require (and validate) an absolute path for any env-var file location consumed by more than one test harness; forked sbt suites and pytest resolve relative paths against different working directories.
