@@ -16,6 +16,7 @@
 from contextlib import contextmanager
 import json
 import re
+from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -940,6 +941,137 @@ def test_autoresolve_query_format(
             Table(name=table_name, share=table_share, schema="default")
         )
         assert resolved_format == expected_format
+
+
+@pytest.mark.parametrize(
+    "for_cdf,reader_features",
+    [
+        (False, DataSharingRestClient.DELTA_SNAPSHOT_READER_FEATURES),
+        (True, DataSharingRestClient.DELTA_CDF_READER_FEATURES),
+    ],
+)
+def test_autoresolve_query_format_capabilities(
+    rest_client: DataSharingRestClient, for_cdf, reader_features
+):
+    sent_capabilities = []
+
+    class MetadataRestClient(DataSharingRestClient):
+        def __init__(self):
+            super().__init__(rest_client._profile)
+
+        @contextmanager
+        def _get_internal(self, *args, **kwargs):
+            sent_capabilities.append(
+                self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER]
+            )
+            headers = {
+                DataSharingRestClient.DELTA_TABLE_VERSION_HEADER: "1",
+                DataSharingRestClient.CAPABILITIES_HEADER: "responseformat=delta",
+            }
+            yield headers, iter(())
+
+    client = MetadataRestClient()
+    resolved_format = client.autoresolve_query_format(
+        Table(name="table_name", share="share_name", schema="schema_name"), for_cdf=for_cdf
+    )
+
+    assert resolved_format == DataSharingRestClient.DELTA_FORMAT
+    assert sent_capabilities == [
+        ";".join(
+            [
+                DataSharingRestClient.DELTA_AND_PARQUET_RESPONSE_FORMAT,
+                reader_features,
+                DataSharingRestClient.VERSIONLESS_CDF,
+            ]
+        )
+    ]
+    assert (
+        client._session.headers[DataSharingRestClient.CAPABILITIES_HEADER]
+        == DataSharingRestClient.VERSIONLESS_CDF
+    )
+
+
+@pytest.mark.parametrize(
+    "server_format,configuration,for_cdf,expected_format",
+    [
+        # CDF on a table with change data feed enabled stays on the parquet path.
+        ("delta", {"delta.enableChangeDataFeed": "true"}, True, "parquet"),
+        ("delta", {"delta.enableChangeDataFeed": "TRUE"}, True, "parquet"),
+        # Parquet CDF can't serve these tables, so CDF follows the server's delta answer.
+        ("delta", {"delta.enableChangeDataFeed": "false"}, True, "delta"),
+        ("delta", {}, True, "delta"),
+        ("delta", None, True, "delta"),
+        # Snapshot queries always follow the server's answer.
+        ("delta", {"delta.enableChangeDataFeed": "true"}, False, "delta"),
+        ("parquet", {}, True, "parquet"),
+    ],
+)
+def test_autoresolve_query_format_cdf_keeps_parquet_for_change_data_feed_tables(
+    rest_client: DataSharingRestClient, server_format, configuration, for_cdf, expected_format
+):
+    delta_metadata: Dict[str, Any] = {
+        "id": "table-id",
+        "format": {"provider": "parquet"},
+        "schemaString": "{}",
+        "partitionColumns": [],
+    }
+    if configuration is not None:
+        delta_metadata["configuration"] = configuration
+    body = [
+        json.dumps({"protocol": {"deltaProtocol": {"minReaderVersion": 3, "minWriterVersion": 7}}}),
+        json.dumps({"metaData": {"deltaMetadata": delta_metadata}}),
+    ]
+
+    class MetadataRestClient(DataSharingRestClient):
+        def __init__(self):
+            super().__init__(rest_client._profile)
+
+        @contextmanager
+        def _get_internal(self, *args, **kwargs):
+            headers = {
+                DataSharingRestClient.DELTA_TABLE_VERSION_HEADER: "1",
+                DataSharingRestClient.CAPABILITIES_HEADER: f"responseformat={server_format}",
+            }
+            yield headers, iter(body)
+
+    resolved_format = MetadataRestClient().autoresolve_query_format(
+        Table(name="table_name", share="share_name", schema="schema_name"), for_cdf=for_cdf
+    )
+
+    assert resolved_format == expected_format
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected_params",
+    [
+        ({}, None),
+        ({"version": 5}, {"version": 5}),
+        ({"timestamp": "2024-01-01T00:00:00Z"}, {"timestamp": "2024-01-01T00:00:00Z"}),
+        # version wins; the two parameters are mutually exclusive in the protocol
+        ({"version": 5, "timestamp": "2024-01-01T00:00:00Z"}, {"version": 5}),
+    ],
+)
+def test_autoresolve_query_format_probe_params(
+    rest_client: DataSharingRestClient, kwargs, expected_params
+):
+    requests = []
+
+    class MetadataRestClient(DataSharingRestClient):
+        def __init__(self):
+            super().__init__(rest_client._profile)
+
+        @contextmanager
+        def _get_internal(self, target, data=None, return_headers=False):
+            requests.append((target, data))
+            yield {DataSharingRestClient.DELTA_TABLE_VERSION_HEADER: "1"}, iter(())
+
+    MetadataRestClient().autoresolve_query_format(
+        Table(name="table_name", share="share_name", schema="schema_name"), for_cdf=True, **kwargs
+    )
+
+    assert requests == [
+        ("/shares/share_name/schemas/schema_name/tables/table_name/metadata", expected_params)
+    ]
 
 
 def test_autoresolve_query_format_restores_baseline_capabilities_after_failure(

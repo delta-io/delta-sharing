@@ -209,8 +209,10 @@ class DataSharingRestClient:
         capabilities.append(DataSharingRestClient.VERSIONLESS_CDF)
         self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] = ";".join(capabilities)
 
-    def set_sharing_capabilities_header(self):
-        self.__set_capabilities_header(DataSharingRestClient.DELTA_AND_PARQUET_RESPONSE_FORMAT)
+    def set_sharing_capabilities_header(self, for_cdf=False):
+        self.__set_capabilities_header(
+            DataSharingRestClient.DELTA_AND_PARQUET_RESPONSE_FORMAT, for_cdf
+        )
 
     def remove_sharing_capabilities_header(self):
         # Parquet view CDF also requires versionlesscdf=true when format preferences are cleared.
@@ -418,18 +420,49 @@ class DataSharingRestClient:
                 metadata=Metadata.from_json(metadata_json["metaData"]),
             )
 
+    @staticmethod
+    def _change_data_feed_enabled(lines) -> bool:
+        """Reads delta.enableChangeDataFeed from the metaData action of a metadata response."""
+        for line in lines:
+            action = json.loads(line)
+            if "metaData" in action:
+                metadata = action["metaData"]
+                metadata = metadata.get("deltaMetadata", metadata)
+                configuration = metadata.get("configuration") or {}
+                enabled = configuration.get("delta.enableChangeDataFeed", "false")
+                return str(enabled).lower() == "true"
+        return False
+
     @retry_with_exponential_backoff
-    def autoresolve_query_format(self, table: Table):
+    def autoresolve_query_format(
+        self,
+        table: Table,
+        for_cdf: bool = False,
+        version: Optional[int] = None,
+        timestamp: Optional[str] = None,
+    ):
         """
         This function determines the query format for the table (parquet or delta).
         It sends a query table metadata request with capabilities set to parquet and delta
         and uses what the server responds to use in the header.
+        Set for_cdf to advertise the reader features the CDF delta path supports. For CDF, delta
+        is only used when the table doesn't have change data feed enabled, i.e. when the parquet
+        CDF path can't serve the query.
+        For CDF, pass the end of the range as version or timestamp so the format matches the
+        snapshot at the end of the CDF range, consistent with the Spark connector.
         """
-        self.set_sharing_capabilities_header()
+        self.set_sharing_capabilities_header(for_cdf)
+
+        data: Dict = {}
+        if version is not None:
+            data["version"] = version
+        elif timestamp is not None:
+            data["timestamp"] = timestamp
 
         try:
             with self._get_internal(
                 f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/metadata",
+                data or None,
                 return_headers=True,
             ) as values:
                 headers = values[0]
@@ -443,10 +476,14 @@ class DataSharingRestClient:
                 response_format = headers[DataSharingRestClient.CAPABILITIES_HEADER]
 
                 # we now parse it to get either "delta" or "parquet"
-                if DataSharingRestClient.DELTA_FORMAT in response_format:
-                    return DataSharingRestClient.DELTA_FORMAT
-                else:
+                if DataSharingRestClient.DELTA_FORMAT not in response_format:
                     return DataSharingRestClient.PARQUET_FORMAT
+                # The parquet CDF path already serves tables with change data feed enabled, while
+                # the delta CDF path can't yet read ranges that contain schema changes. Keep those
+                # tables on parquet so CDF queries that work today don't change paths.
+                if for_cdf and DataSharingRestClient._change_data_feed_enabled(values[1]):
+                    return DataSharingRestClient.PARQUET_FORMAT
+                return DataSharingRestClient.DELTA_FORMAT
         finally:
             # removing the client-reader-features that were set to avoid diverging standard codepath
             self.remove_sharing_capabilities_header()
