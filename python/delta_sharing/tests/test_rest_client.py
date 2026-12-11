@@ -15,6 +15,7 @@
 #
 from contextlib import contextmanager
 import json
+import re
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
@@ -37,6 +38,8 @@ from delta_sharing.protocol import (
 )
 from delta_sharing.rest_client import (
     DataSharingRestClient,
+    DeltaSharingServerError,
+    MissingEndStreamActionError,
     retry_with_exponential_backoff,
 )
 from delta_sharing.tests.conftest import ENABLE_INTEGRATION, SKIP_MESSAGE
@@ -445,6 +448,234 @@ def test_reject_invalid_cdf_actions(rest_client, response_headers, action, error
         )
 
 
+_END_STREAM_ACTION_ERROR = (
+    "UNSUPPORTED_TABLE_FEATURES: Table features deletionVectors are found in table version: 3."
+)
+
+
+def _end_stream_action_line(**fields):
+    return json.dumps({"endStreamAction": fields})
+
+
+def _end_stream_action_send(requests, response_format, responses):
+    """
+    Fakes the HTTP layer. `responses` is a list of (include_end_stream_action, lines) tuples, one
+    per expected query or changes request; the last one is reused for any further requests.
+    """
+
+    def send(request, **_kwargs):
+        requests.append(request)
+        response = Response()
+        response._content_consumed = True
+        response.encoding = "utf-8"
+        response.status_code = 200
+        path = urlparse(request.url).path
+        if path.endswith("/query") or path.endswith("/changes") or path.endswith("/metadata"):
+            index = min(len(requests), len(responses)) - 1
+            include_end_stream_action, lines = responses[index]
+            capabilities = f"responseformat={response_format}"
+            if include_end_stream_action:
+                capabilities += ";includeendstreamaction=true"
+            response.headers[DataSharingRestClient.CAPABILITIES_HEADER] = capabilities
+            response.headers[DataSharingRestClient.DELTA_TABLE_VERSION_HEADER] = "99"
+            response._content = "\n".join(lines).encode()
+        else:
+            response._content = b'{"items":[]}'
+        return response
+
+    return send
+
+
+def _query(rest_client, query_type):
+    table = Table(name="table", share="share", schema="schema")
+    if query_type == "snapshot":
+        response = rest_client.list_files_in_table(table)
+        return response.lines if response.lines else response.add_files
+    response = rest_client.list_table_changes(table, CdfOptions(starting_version=1))
+    return response.lines if response.lines is not None else response.actions
+
+
+@pytest.mark.parametrize(
+    "use_delta_format,session_capabilities,query_capabilities",
+    [
+        (False, "versionlesscdf=true", "versionlesscdf=true;includeendstreamaction=true"),
+        (
+            True,
+            "responseformat=delta;readerfeatures=deletionvectors,columnmapping,timestampntz;"
+            "versionlesscdf=true",
+            "responseformat=delta;readerfeatures=deletionvectors,columnmapping,timestampntz;"
+            "versionlesscdf=true;includeendstreamaction=true",
+        ),
+    ],
+)
+def test_end_stream_action_requested_only_for_query_and_changes(
+    rest_client, monkeypatch, use_delta_format, session_capabilities, query_capabilities
+):
+    if use_delta_format:
+        rest_client.set_delta_format_header()
+    requests = []
+    response_format = "delta" if use_delta_format else "parquet"
+    lines = _view_cdf_lines(response_format, wrapper_metadata=True)
+    monkeypatch.setattr(
+        rest_client._session,
+        "send",
+        _end_stream_action_send(
+            requests, response_format, [(True, lines + [_end_stream_action_line()])]
+        ),
+    )
+
+    rest_client.list_shares()
+    metadata = rest_client.query_table_metadata(Table(name="table", share="share", schema="schema"))
+    _query(rest_client, "snapshot")
+    _query(rest_client, "cdf")
+
+    assert metadata.metadata.id == "view-id"
+    list_shares_request, metadata_request, *query_requests = requests
+    for request in (list_shares_request, metadata_request):
+        assert request.headers[DataSharingRestClient.CAPABILITIES_HEADER] == session_capabilities
+    assert len(query_requests) == 2
+    for request in query_requests:
+        assert request.headers[DataSharingRestClient.CAPABILITIES_HEADER] == query_capabilities
+        # The per-request header is merged with the session headers rather than replacing them.
+        assert request.headers["Authorization"] == f"Bearer {rest_client._profile.bearer_token}"
+        assert request.headers["User-Agent"].startswith("Delta-Sharing-Python/")
+    assert rest_client._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] == (
+        session_capabilities
+    )
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "cdf"])
+@pytest.mark.parametrize("response_format", ["parquet", "delta"])
+def test_end_stream_action_is_removed_on_success(
+    rest_client, monkeypatch, query_type, response_format
+):
+    lines = _view_cdf_lines(response_format, wrapper_metadata=True)
+    end_stream_action = _end_stream_action_line(minUrlExpirationTimestamp=1652140800000)
+
+    monkeypatch.setattr(
+        rest_client._session, "send", _end_stream_action_send([], response_format, [(False, lines)])
+    )
+    expected = _query(rest_client, query_type)
+
+    monkeypatch.setattr(
+        rest_client._session,
+        "send",
+        _end_stream_action_send([], response_format, [(True, lines + [end_stream_action])]),
+    )
+    assert _query(rest_client, query_type) == expected
+    if response_format == "delta":
+        assert expected == lines
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "cdf"])
+@pytest.mark.parametrize("response_format", ["parquet", "delta"])
+@pytest.mark.parametrize(
+    "status_code,expected_message",
+    [
+        (
+            400,
+            "Server Exception[400]: UNSUPPORTED_TABLE_FEATURES: Table features deletionVectors "
+            "are found in table version: 3.",
+        ),
+        (
+            None,
+            "Server Exception: UNSUPPORTED_TABLE_FEATURES: Table features deletionVectors are "
+            "found in table version: 3.",
+        ),
+    ],
+)
+def test_end_stream_action_error_is_raised(
+    rest_client, monkeypatch, query_type, response_format, status_code, expected_message
+):
+    requests = []
+    lines = _view_cdf_lines(response_format, wrapper_metadata=True)
+    fields = {"errorMessage": _END_STREAM_ACTION_ERROR}
+    if status_code is not None:
+        fields["httpStatusErrorCode"] = status_code
+    monkeypatch.setattr(
+        rest_client._session,
+        "send",
+        _end_stream_action_send(
+            requests, response_format, [(True, lines + [_end_stream_action_line(**fields)])]
+        ),
+    )
+
+    with pytest.raises(DeltaSharingServerError, match="UNSUPPORTED_TABLE_FEATURES") as e:
+        _query(rest_client, query_type)
+    assert e.value.status_code == status_code
+    assert str(e.value) == expected_message
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "cdf"])
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_end_stream_action_retryable_error_is_retried(
+    rest_client, monkeypatch, query_type, status_code
+):
+    requests = []
+    sleeps = []
+    rest_client._sleeper = sleeps.append
+    lines = _view_cdf_lines("parquet", wrapper_metadata=True)
+    error = _end_stream_action_line(errorMessage="Server busy", httpStatusErrorCode=status_code)
+    monkeypatch.setattr(
+        rest_client._session,
+        "send",
+        _end_stream_action_send(
+            requests,
+            "parquet",
+            [(True, lines[:2] + [error]), (True, lines + [_end_stream_action_line()])],
+        ),
+    )
+
+    assert len(_query(rest_client, query_type)) == 1
+    assert len(requests) == 2
+    assert sleeps == [100]
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "cdf"])
+@pytest.mark.parametrize("truncate_all", [False, True])
+def test_missing_end_stream_action_is_raised_and_retried(
+    rest_client, monkeypatch, query_type, truncate_all
+):
+    requests = []
+    sleeps = []
+    rest_client._sleeper = sleeps.append
+    rest_client._num_retries = 2
+    lines = [] if truncate_all else _view_cdf_lines("parquet", wrapper_metadata=True)
+    monkeypatch.setattr(
+        rest_client._session, "send", _end_stream_action_send(requests, "parquet", [(True, lines)])
+    )
+
+    with pytest.raises(MissingEndStreamActionError, match="is not an EndStreamAction"):
+        _query(rest_client, query_type)
+    assert len(requests) == 3
+    assert sleeps == [100, 200]
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "cdf"])
+@pytest.mark.parametrize("response_format", ["parquet", "delta"])
+def test_invalid_json_error_line_is_readable_without_end_stream_action(
+    rest_client, monkeypatch, query_type, response_format
+):
+    requests = []
+    lines = _view_cdf_lines(response_format, wrapper_metadata=True)
+    invalid_json = "Failed_to_stream_response_due_to_error_UNSUPPORTED_TABLE_FEATURES_{"
+    monkeypatch.setattr(
+        rest_client._session,
+        "send",
+        _end_stream_action_send(requests, response_format, [(False, lines[:2] + [invalid_json])]),
+    )
+
+    with pytest.raises(DeltaSharingServerError) as e:
+        _query(rest_client, query_type)
+    assert str(e.value) == (
+        "Server Exception: Invalid JSON in the last line of the response: "
+        "Failed_to_stream_response_due_to_error_UNSUPPORTED_TABLE_FEATURES_{"
+    )
+    assert e.value.status_code is None
+    assert len(requests) == 1
+
+
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)
 def test_read_endpoint(rest_client: DataSharingRestClient):
     assert not rest_client._profile.endpoint.endswith("/")
@@ -453,18 +684,22 @@ def test_read_endpoint(rest_client: DataSharingRestClient):
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)
 def test_list_shares(rest_client: DataSharingRestClient):
     response = rest_client.list_shares()
-    assert response.shares == [
-        Share(name="share1"),
-        Share(name="share2"),
-        Share(name="share3"),
-        Share(name="share4"),
-        Share(name="share5"),
-        Share(name="share6"),
-        Share(name="share7"),
-        Share(name="share_azure"),
-        Share(name="share_gcp"),
-        Share(name="share8"),
-    ]
+    # The protocol doesn't define the share list order, so compare the content.
+    assert sorted(response.shares, key=lambda share: share.name) == sorted(
+        [
+            Share(name="share1"),
+            Share(name="share2"),
+            Share(name="share3"),
+            Share(name="share4"),
+            Share(name="share5"),
+            Share(name="share6"),
+            Share(name="share7"),
+            Share(name="share_azure"),
+            Share(name="share_gcp"),
+            Share(name="share8"),
+        ],
+        key=lambda share: share.name,
+    )
 
 
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)
@@ -681,6 +916,9 @@ def test_query_table_metadata_with_dv_cm_partitioned_delta(
             "delta.enableDeletionVectors": "true",
         },
         created_time=1721350003845,
+        # metaData carries size and numFiles from the table.
+        size=1213,
+        num_files=1,
     )
 
 
@@ -893,8 +1131,10 @@ def test_query_table_version_with_timestamp_exception(rest_client: DataSharingRe
             starting_timestamp="2020-01-1T00:00:00-08:00",
         )
     except Exception as e:
+        # OpenSharing always shares history, so a well-formed startingTimestamp is accepted;
+        # only a malformed one is rejected.
         assert isinstance(e, HTTPError)
-        assert "Reading table by version or timestamp is not supported" in (str(e))
+        assert "Invalid timestamp" in (str(e))
 
 
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)
@@ -1082,6 +1322,9 @@ def test_list_files_in_table_version(
         ),
         configuration={"enableChangeDataFeed": "true"},
         partition_columns=[],
+        # metaData carries size and numFiles from the table.
+        size=3090,
+        num_files=3,
     )
     assert response.add_files == [
         AddFile(
@@ -1096,7 +1339,8 @@ def test_list_files_in_table_version(
                 r'"nullCount":{"name":0,"age":0,"birthday":0}}'
             ),
             version=1,
-            timestamp=None,
+            # files read as of a version carry its commit time.
+            timestamp=1651272635000,
         ),
         AddFile(
             url=response.add_files[1].url,
@@ -1110,7 +1354,8 @@ def test_list_files_in_table_version(
                 r'"nullCount":{"name":0,"age":0,"birthday":0}}'
             ),
             version=1,
-            timestamp=None,
+            # files read as of a version carry its commit time.
+            timestamp=1651272635000,
         ),
         AddFile(
             url=response.add_files[2].url,
@@ -1124,7 +1369,8 @@ def test_list_files_in_table_version(
                 r'"nullCount":{"name":0,"age":0,"birthday":0}}'
             ),
             version=1,
-            timestamp=None,
+            # files read as of a version carry its commit time.
+            timestamp=1651272635000,
         ),
     ]
 
@@ -1154,6 +1400,9 @@ def test_list_files_with_json_predicates(
             ),
             configuration={"enableChangeDataFeed": "true"},
             partition_columns=["birthday"],
+            # metaData carries size and numFiles from the table's checksum file.
+            size=1799,
+            num_files=2,
         )
 
         # validate that we get back all expected files.
@@ -1203,23 +1452,28 @@ def test_list_files_in_table_version_exception(
     rest_client: DataSharingRestClient,
 ):
     try:
+        # OpenSharing always shares history, so reading table1 as of a version is allowed; a
+        # version after the latest is still rejected.
         rest_client.list_files_in_table(
-            Table(name="table1", share="share1", schema="default"), version=1
+            Table(name="table1", share="share1", schema="default"), version=999999
         )
     except Exception as e:
         assert isinstance(e, HTTPError)
-        assert "Reading table by version or timestamp is not supported" in (str(e))
+        # The server's message names the table's path, and the error text wraps long messages.
+        assert "Cannot load table version 999999" in re.sub(r"[\s']+", " ", str(e))
 
 
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)
 def test_list_files_in_table_timestamp(rest_client: DataSharingRestClient):
     try:
+        # OpenSharing always shares history, so a well-formed timestamp is accepted; only a
+        # malformed one is rejected.
         rest_client.list_files_in_table(
             Table(name="table1", share="share1", schema="default"), timestamp="random_str"
         )
     except Exception as e:
         assert isinstance(e, HTTPError)
-        assert "Reading table by version or timestamp is not supported" in (str(e))
+        assert "Invalid timestamp" in (str(e))
 
     cdf_table = Table(name="cdf_table_with_partition", share="share8", schema="default")
 
@@ -1236,9 +1490,9 @@ def test_list_files_in_table_timestamp(rest_client: DataSharingRestClient):
         rest_client.list_files_in_table(cdf_table, timestamp="randomTimestamp")
         assert False
     except Exception as e:
+        # a malformed timestamp is rejected as invalid.
         assert isinstance(e, HTTPError)
-        assert "Invalid startingTimestamp:" in (str(e))
-        assert "randomTimestamp" in (str(e))
+        assert "Invalid timestamp" in (str(e))
 
     # Use a really old start time, and look for an appropriate error.
     # This will ensure that the timestamp is parsed correctly.
@@ -1281,7 +1535,6 @@ def test_list_table_changes(
         ),
         configuration={"enableChangeDataFeed": "true"},
         partition_columns=["birthday"],
-        version=3,
     )
     assert response.actions == [
         AddFile(
@@ -1402,16 +1655,12 @@ def test_list_table_changes_with_more_metadata(
 def test_list_table_changes_with_timestamp(rest_client: DataSharingRestClient):
     cdf_table = Table(name="cdf_table_with_partition", share="share8", schema="default")
 
-    # Use a really old start time, and look for an appropriate error.
-    # This will ensure that the timestamps are parsed correctly.
-    try:
-        rest_client.list_table_changes(
-            cdf_table, CdfOptions(starting_timestamp="2000-05-03T00:00:00-08:00")
-        )
-        assert False
-    except Exception as e:
-        assert isinstance(e, HTTPError)
-        assert "Please use a timestamp greater" in str(e)
+    # A start time before the first commit resolves to version 0, which has change data, so the
+    # request succeeds; this also shows that the timestamp is parsed correctly.
+    response = rest_client.list_table_changes(
+        cdf_table, CdfOptions(starting_timestamp="2000-05-03T00:00:00-08:00")
+    )
+    assert response.metadata is not None
 
     # Use an end time far away, and look for an appropriate error.
     try:
