@@ -1,0 +1,98 @@
+# TEMPORARY smoke test, not for merge: runs the engineer jobs' test setup with the
+# real scripts (test server, test user, bot-test), without the engine or a model.
+name: Smoke - engineer E2E
+on:
+  pull_request:
+    paths:
+      - '.github/smoke/**'
+      - '.github/workflows/smoke-engineer-e2e.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hosted
+            runner: '"ubuntu-24.04"'
+            mode: full
+          - name: self-hosted
+            runner: '["self-hosted", "Linux", "X64", "delta-sharing-linux"]'
+            mode: no-keys
+    name: ${{ matrix.name }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: bot-control
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: bot-work
+          persist-credentials: false
+      - name: Job-local runtime (what setup-bot-engine creates)
+        run: |
+          set -euo pipefail
+          umask 077
+          runtime=$(mktemp -d "$RUNNER_TEMP/delta-sharing-bot.XXXXXXXX")
+          mkdir -p "$runtime/venv/bin" "$runtime/home"
+          touch "$runtime/gitconfig"
+          {
+            printf 'BOT_RUNTIME=%s\n' "$runtime"
+            printf 'HOME=%s/home\n' "$runtime"
+            printf 'GIT_CONFIG_GLOBAL=%s/gitconfig\n' "$runtime"
+            printf 'REPO_ROOT=%s/bot-work\n' "$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+          printf '%s/venv/bin\n' "$runtime" >> "$GITHUB_PATH"
+      - name: Provision test toolchains
+        uses: ./bot-control/.github/actions/setup-bot-tests
+      - name: Start the E2E test server
+        env:
+          AWS_ACCESS_KEY_ID: ${{ matrix.mode == 'full' && secrets.AWS_ACCESS_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ matrix.mode == 'full' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          AZURE_TEST_ACCOUNT_KEY: ${{ matrix.mode == 'full' && secrets.AZURE_TEST_ACCOUNT_KEY || '' }}
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ matrix.mode == 'full' && secrets.GOOGLE_SERVICE_ACCOUNT_KEY || '' }}
+        run: bash bot-control/.github/scripts/bot-e2e.sh start-server
+      - name: Remove the test account an earlier smoke run left behind (one-off)
+        run: |
+          # No engineer job runs on this runner yet, so any other dsbot-<run>-<attempt> account is a smoke leftover.
+          for u in $(getent passwd | cut -d: -f1 | grep -E '^dsbot-[0-9]+-[0-9]+$' || true); do
+            [ "$u" = "dsbot-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] && continue
+            echo "removing leftover $u"
+            for i in 1 2 3 4 5; do sudo -n pkill -KILL -u "$u" || true; sleep 1; pgrep -u "$u" >/dev/null 2>&1 || break; done
+            sudo -n userdel --remove "$u" || echo "::error::could not remove $u"
+          done
+          getent passwd | cut -d: -f1 | grep -E '^dsbot-' || echo "no dsbot accounts"
+      - name: Runner registration file modes (no contents)
+        run: |
+          root=$(dirname "$(dirname "$RUNNER_WORKSPACE")")
+          ls -ld "$root" "$root"/.credentials "$root"/.credentials_rsaparams 2>&1 | awk '{print $1, $3, $NF}' || true
+      - name: Create the unprivileged test user
+        run: bash bot-control/.github/scripts/bot-e2e.sh create-agent
+      - name: Diagnostics (job user)
+        run: |
+          head -n 4 /etc/os-release || true
+          echo "PATH=$PATH"
+          for t in cc gcc clang make flock tar xargs python3.11 curl; do printf '%s -> %s\n' "$t" "$(command -v "$t" || echo MISSING)"; done
+      - name: Drive bot-test as the engine would
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash bot-control/.github/smoke/engineer-e2e.sh "$MODE"
+      - name: Stop the E2E test server and remove the test user
+        if: always()
+        run: bash bot-control/.github/scripts/bot-e2e.sh cleanup
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          left=$(getent passwd | cut -d: -f1 | grep -E '^dsbot-' || true)
+          if [ -n "$left" ]; then echo "::error::test users remain: $left"; exit 1; fi
+          if [ -n "${BOT_RUNTIME:-}" ] && [ -e "$BOT_RUNTIME/e2e" ]; then echo "::error::server files remain"; exit 1; fi
+          if [ -n "${BOT_TOOLS:-}" ] && [ -e "$BOT_TOOLS" ]; then echo "::error::tools directory remains"; exit 1; fi
+          if pgrep -f TestDeltaSharingServer >/dev/null; then echo "::error::test server still running"; exit 1; fi
+          echo "clean"
