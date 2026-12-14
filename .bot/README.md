@@ -62,7 +62,8 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    code and should use an ephemeral isolated worker. Keep engineer activation off
    until its isolation and the write-token exposure below have explicit approval.
 4. Worker prerequisites: Python 3.11 with venv, Git, `gh`, curl, tar and native
-   C/C++ build prerequisites, plus approved access to the engine, GitHub Actions
+   C/C++ build prerequisites (a `cc` on the default system path; Python tests
+   build a native wrapper), plus approved access to the engine, GitHub Actions
    downloads, model endpoints and dependency registries. The workflows provision
    Node 22; engineer jobs also provision Java 8/17, uv and a job-local Rust
    toolchain for the native Python wrapper. Set optional variable

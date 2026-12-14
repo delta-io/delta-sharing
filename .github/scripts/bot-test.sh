@@ -84,7 +84,7 @@ stage_profile() {
   agent_env+=(DELTA_SHARING_TEST_PROFILE="$agent_home/e2e-profile.share")
 }
 
-# run_as_agent JAVA_HOME SUBDIR CMD...
+# run_as_agent JAVA_HOME SUBDIR CMD... (JAVA_HOME is empty for the Python modes)
 run_as_agent() {
   local java_home=$1 subdir=$2 rc=0; shift 2
   require_agent
@@ -94,6 +94,12 @@ run_as_agent() {
   flock 9
   sudo -n pkill -KILL -u "$agent" || true
   build_agent_env "$java_home"
+  # Python runs build the native wrapper first, which needs a C compiler on the runner.
+  if [[ -z $java_home ]] && ! as_agent "$agent_home" /bin/sh -c 'command -v cc' > /dev/null 2>&1; then
+    printf '%s\n' 'This runner has no C compiler (cc), so the native Python wrapper cannot be built' \
+      'and Python tests and lint cannot run here. Report this as blocked; do not retry.' >&2
+    exit 3
+  fi
   sync_checkout
   stage_profile
   as_agent "$work/$subdir" "$@" || rc=$?
