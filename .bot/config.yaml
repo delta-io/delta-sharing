@@ -8,6 +8,7 @@ max_replies_per_thread: 5
 bash_timeout: 1800
 # Defense in depth, not an OS sandbox. Agent-authored tests can execute code.
 denied_subpaths:
+  - .git
   - .github
   - .bot
   - .claude

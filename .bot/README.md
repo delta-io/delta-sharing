@@ -125,9 +125,12 @@ test and lint shapes and three read-only `git-*` views of the checkout.
 
 Tests and lint run code from the checkout, so they never run as the job user:
 
-- `bot-e2e.sh create-agent` creates an unprivileged user for the job, checks that
-  it has no `sudo` and cannot read the bot runtime or the test server's process and
-  files, and checks that it can run the toolchains. `cleanup` removes it.
+- `bot-e2e.sh create-agent` creates an unprivileged user named after the run,
+  checks that it has no `sudo` and cannot read the bot runtime or the test
+  server's process and files, and checks that it can run the toolchains.
+  `cleanup` removes it and fails the job if the user, its processes or the test
+  server remain. Users left by jobs that never reached cleanup are removed by a
+  later job once they are six hours old.
 - Each `bot-test` run copies the checkout, without `.git`, into that user's home
   and runs there as that user with a fixed environment (`env -i`). Nothing is
   copied back. Model, GitHub and cloud credentials and caller variables are not
@@ -140,7 +143,8 @@ the cloud test secrets, the same ones Build and Test uses, and they stay in that
 process and its private directory. Tests get only the server's recipient profile
 through `DELTA_SHARING_TEST_PROFILE`, so they read the shared test tables through
 short-lived signed URLs. Without the secrets no server starts and integration
-tests skip. Suites of the deprecated reference server (`server/`) read cloud
+tests skip. The server uses fixed local ports, so a second engineer job on the
+same host fails at this step until the first has finished. Suites of the deprecated reference server (`server/`) read cloud
 storage directly and still cannot run in a bot job. `.github/tests` pins which
 step gets the secrets and the launcher's behavior.
 

@@ -436,6 +436,7 @@ class WorkflowTests(unittest.TestCase):
     def test_engineer_can_only_run_the_trusted_launcher(self):
         config = yaml.safe_load((ROOT / ".bot/config.yaml").read_text())
         self.assertEqual(config["bash_allowlist"], [["bot-test"]])
+        self.assertIn(".git", config["denied_subpaths"])
         action = (ROOT / ".github/actions/setup-bot-tests/action.yml").read_text()
         self.assertIn('install -m 700 "$SCRIPT_ROOT/bot-test.sh" "$BOT_RUNTIME/venv/bin/bot-test"', action)
         # The Rust toolchain must be readable by the test user, so not under BOT_RUNTIME.
@@ -473,6 +474,7 @@ class InstallBoundaryTests(unittest.TestCase):
 
 SUDO_STUB = r"""#!/bin/bash
 # Stand-in for sudo: records the call and runs "-u USER" commands as the current user.
+# useradd/userdel keep a list of "existing" users in $STUB_USERS for the stand-in id.
 printf '%s\n' "$*" >> "$STUB_LOG"
 if [ "$1" = -n ] && [ "$2" = -u ]; then
   [ "$4" = -H ] && [ "$5" = -- ] || exit 97
@@ -481,8 +483,21 @@ if [ "$1" = -n ] && [ "$2" = -u ]; then
   if [ -n "${STUB_DENY:-}" ] && [[ "$*" =~ $STUB_DENY ]]; then exit 1; fi
   HOME="$STUB_AGENT_HOME" exec "$@"
 fi
-[ "$2" = pkill ] && exit 1
+case "$2" in
+  pkill) exit 1 ;;
+  find) shift; exec "$@" ;;
+  useradd) echo "${@: -1}" >> "$STUB_USERS" ;;
+  userdel)
+    [ -z "${STUB_USERDEL_FAILS:-}" ] || exit 1
+    grep -vx "${@: -1}" "$STUB_USERS" > "$STUB_USERS.new" || true
+    mv "$STUB_USERS.new" "$STUB_USERS" ;;
+esac
 exit 0
+"""
+ID_STUB = r"""#!/bin/bash
+# Stand-in for id: "id -u NAME" succeeds for the users listed in $STUB_USERS.
+if [ "$1" = -u ] && [ -n "${2:-}" ]; then grep -qx "$2" "$STUB_USERS" 2>/dev/null && echo 1500; exit $?; fi
+exec /usr/bin/id "$@"
 """
 ALLOWED_CHILD_ENV = {"CI", "HOME", "USER", "LOGNAME", "LANG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
                      "GIT_TERMINAL_PROMPT", "SPARK_LOCAL_IP", "PATH", "JAVA_HOME", "DELTA_SHARING_TEST_PROFILE",
@@ -701,7 +716,14 @@ class E2eSupportTests(unittest.TestCase):
         self.home.mkdir()
         write_script(self.root / "ws/bot-control/build/sbt", SBT_STUB)
         write_script(self.root / "bin/sudo", SUDO_STUB)
-        write_script(self.root / "bin/getent", f"#!/bin/sh\necho 'dsbot-agent:x:1500:1500::{self.home}:/bin/bash'\n")
+        self.agent = "dsbot-123-1"
+        self.passwd = self.root / "passwd"
+        self.passwd.write_text(f"{self.agent}:x:1500:1500::{self.home}:/bin/bash\n")
+        (self.root / "users").write_text("")
+        write_script(self.root / "bin/id", ID_STUB)
+        write_script(self.root / "bin/getent", "#!/bin/sh\n"
+                     f'if [ -n "$2" ]; then grep "^$2:" {shlex.quote(str(self.passwd))}; '
+                     f"else cat {shlex.quote(str(self.passwd))}; fi\n")
         for tool in ("uv", "cargo", "jdk8/bin/java", "jdk17/bin/java"):
             write_script(self.root / "tools" / tool, "#!/bin/sh\nexit 0\n")
         write_script(self.root / "bin/uv", "#!/bin/sh\nexit 0\n")
@@ -709,6 +731,7 @@ class E2eSupportTests(unittest.TestCase):
         self.env = {"PATH": f"{self.root / 'bin'}:{os.defpath}", "HOME": str(self.root),
                     "BOT_RUNTIME": str(self.runtime), "GITHUB_WORKSPACE": str(self.root / "ws"),
                     "GITHUB_ENV": str(self.root / "github-env"), "E2E_SERVER_START_TIMEOUT": "20",
+                    "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "STUB_USERS": str(self.root / "users"),
                     "JAVA_HOME_8_X64": str(self.root / "tools/jdk8"), "JAVA_HOME_17_X64": str(self.root / "tools/jdk17"),
                     "STUB_LOG": str(self.root / "sudo.log"), "STUB_AGENT_HOME": str(self.home)}
         self.secrets = {"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret",
@@ -766,11 +789,11 @@ class E2eSupportTests(unittest.TestCase):
         must_deny = "^(sudo -n true|ls |cat /proc/4242/environ|kill -0 4242)"
         result = self.run_step("create-agent", STUB_DENY=must_deny)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root / "github-env").read_text(), "BOT_TEST_USER=dsbot-agent\n")
+        self.assertEqual((self.root / "github-env").read_text(), f"BOT_TEST_USER={self.agent}\n")
         calls = (self.root / "sudo.log").read_text().splitlines()
-        self.assertEqual(calls[0], "-n useradd --create-home --user-group --shell /bin/bash dsbot-agent")
+        self.assertEqual(calls[0], f"-n useradd --create-home --user-group --shell /bin/bash {self.agent}")
         self.assertEqual(calls[1], f"-n chmod 700 {self.home}")
-        probes = [c.removeprefix("-n -u dsbot-agent -H -- ") for c in calls[2:]]
+        probes = [c.removeprefix(f"-n -u {self.agent} -H -- ") for c in calls[2:]]
         self.assertEqual(probes, ["sudo -n true", f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
                                   "cat /proc/4242/environ", "kill -0 4242",
                                   f"{self.root / 'tools/jdk17/bin/java'} -version",
@@ -783,10 +806,51 @@ class E2eSupportTests(unittest.TestCase):
                               (must_deny + "|cargo", "cannot run cargo")):
             with self.subTest(deny=deny):
                 (self.root / "github-env").unlink(missing_ok=True)
+                (self.root / "users").write_text("")
                 result = self.run_step("create-agent", STUB_DENY=deny)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stdout)
                 self.assertFalse((self.root / "github-env").exists())
+
+
+    def test_only_stale_users_of_other_runs_are_removed(self):
+        old = time.time() - 7 * 3600
+        homes = {}
+        for name, stale in (("dsbot-77-1", True), ("dsbot-88-2", False), ("dsbot-agent", True), ("postgres", True)):
+            homes[name] = self.root / "homes" / name
+            homes[name].mkdir(parents=True)
+            if stale:
+                os.utime(homes[name], (old, old))
+        self.passwd.write_text(self.passwd.read_text() + "".join(
+            f"{name}:x:1600:1600::{home}:/bin/bash\n" for name, home in homes.items()))
+        (self.root / "users").write_text("".join(f"{name}\n" for name in homes))
+        result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|ls |cat |kill )")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Removing stale test user dsbot-77-1", result.stdout)
+        removed = [c.split()[-1] for c in (self.root / "sudo.log").read_text().splitlines() if " userdel " in c]
+        self.assertEqual(removed, ["dsbot-77-1"])
+        self.assertEqual((self.root / "users").read_text().split(), ["dsbot-88-2", "dsbot-agent", "postgres", self.agent])
+
+    def test_cleanup_fails_when_the_test_user_cannot_be_removed(self):
+        (self.runtime / "e2e").mkdir()
+        (self.root / "users").write_text(f"{self.agent}\n")
+        result = self.run_step("cleanup", STUB_USERDEL_FAILS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"Could not remove the test user {self.agent}", result.stdout)
+        self.assertFalse((self.runtime / "e2e").exists())   # the rest of cleanup still ran
+        calls = (self.root / "sudo.log").read_text().splitlines()
+        self.assertEqual(calls[0], f"-n pkill -KILL -u {self.agent}")
+        self.assertIn(f"-n userdel --remove {self.agent}", calls)
+        # Once it can be removed, cleanup succeeds, and again when there is nothing left.
+        self.assertEqual(self.run_step("cleanup").returncode, 0)
+        self.assertEqual(self.run_step("cleanup").returncode, 0)
+
+    def test_a_leftover_user_of_this_run_blocks_creating_a_new_one(self):
+        (self.root / "users").write_text(f"{self.agent}\n")
+        result = self.run_step("create-agent", STUB_USERDEL_FAILS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not be removed", result.stdout)
+        self.assertNotIn("useradd", (self.root / "sudo.log").read_text())
 
 
 if __name__ == "__main__":
