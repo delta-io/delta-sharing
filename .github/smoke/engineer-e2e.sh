@@ -67,7 +67,13 @@ PY
 else
   expect 0 bot-test scala-client-test '*DeltaSharingFileProfileProviderSuite'
   has "Tests: succeeded [1-9][0-9]*, failed 0"
-  expect 0 bot-test python-test delta_sharing/tests/test_protocol.py
-  has "passed"
+  if command -v cc > /dev/null; then
+    expect 0 bot-test python-test delta_sharing/tests/test_protocol.py
+    has "passed"
+  else
+    # No C compiler on this runner: bot-test must say so instead of failing in the build.
+    expect 3 bot-test python-test delta_sharing/tests/test_protocol.py
+    has "no C compiler"
+  fi
 fi
 echo "SMOKE PASSED ($mode)"
