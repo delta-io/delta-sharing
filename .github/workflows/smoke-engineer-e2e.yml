@@ -76,7 +76,8 @@ jobs:
       - name: Nothing is left behind
         if: always()
         run: |
-          if id dsbot-agent >/dev/null 2>&1; then echo "::error::test user still exists"; exit 1; fi
+          left=$(getent passwd | cut -d: -f1 | grep -E '^dsbot-' || true)
+          if [ -n "$left" ]; then echo "::error::test users remain: $left"; exit 1; fi
           if [ -n "${BOT_RUNTIME:-}" ] && [ -e "$BOT_RUNTIME/e2e" ]; then echo "::error::server files remain"; exit 1; fi
           if [ -n "${BOT_TOOLS:-}" ] && [ -e "$BOT_TOOLS" ]; then echo "::error::tools directory remains"; exit 1; fi
           if pgrep -f TestDeltaSharingServer >/dev/null; then echo "::error::test server still running"; exit 1; fi
