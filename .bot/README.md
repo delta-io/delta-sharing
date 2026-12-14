@@ -73,6 +73,8 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    running commands as the test user they create, plus `flock`, `tar` and `xargs`.
    Grant the job user only those rights, preferably through a root-owned helper
    that fixes the arguments and the `dsbot-<run>-<attempt>` user names.
+   The job user's home directory must not be listable or enterable by other
+   users (mode 0700 or 0750); the job stops otherwise.
    Dependency access must follow the approved registry policy. If egress requires
    a mirror, have maintainers adapt the job-local registry configuration without
    putting mirror credentials in agent-visible environments.
