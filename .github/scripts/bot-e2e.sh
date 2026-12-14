@@ -6,10 +6,13 @@
 #                 cloud test secrets; they stay in the server process.
 #   create-agent  Create the unprivileged user that bot-test runs tests as, and check
 #                 that it can use the test toolchains but not the job user's files.
-#   cleanup       Remove that user and stop the server. Safe to run more than once.
+#   cleanup       Remove that user and stop the server. Safe to run more than once;
+#                 fails if the user, its processes or the server remain.
 set -euo pipefail
 
-AGENT=dsbot-agent
+# One user per run, so jobs that share a host never touch each other's user.
+AGENT="dsbot-${GITHUB_RUN_ID:?GITHUB_RUN_ID is required}-${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is required}"
+STALE_MINUTES=360   # far longer than a job can run
 READY=DELTA_SHARING_TEST_SERVER_READY
 PRIVATE="${BOT_RUNTIME:-}/e2e"   # under BOT_RUNTIME, which only the job user can enter
 
@@ -46,13 +49,30 @@ start_server() {
   echo "Test server is ready after ${waited}s"
 }
 
-remove_agent() {
-  id -u "$AGENT" >/dev/null 2>&1 || return 0
-  sudo -n pkill -KILL -u "$AGENT" || true
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$AGENT" >/dev/null 2>&1 || break; sleep 0.5; done
-  sudo -n find /tmp /var/tmp -xdev -user "$AGENT" -delete 2>/dev/null || true
-  sudo -n userdel --remove "$AGENT" || echo "::warning::Could not remove the test user $AGENT"
+# remove_user USER: kill its processes and delete it. Returns 1 if either remains.
+remove_user() {
+  local user=$1 i
+  id -u "$user" >/dev/null 2>&1 || return 0
+  sudo -n pkill -KILL -u "$user" || true   # exits 1 when there is nothing to kill
+  for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$user" >/dev/null 2>&1 || break; sleep 0.5; done
+  sudo -n find /tmp /var/tmp -xdev -user "$user" -delete 2>/dev/null || true
+  sudo -n userdel --remove "$user" || true
+  if id -u "$user" >/dev/null 2>&1 || pgrep -u "$user" >/dev/null 2>&1; then
+    echo "::error::Could not remove the test user $user or its processes; remove them on the runner."
+    return 1
+  fi
+}
+
+# Users left by jobs that never reached cleanup (for example a runner that was stopped).
+remove_stale_users() {
+  local user home
+  while IFS=: read -r user _ _ _ _ home _; do
+    [[ $user =~ ^dsbot-[0-9]+-[0-9]+$ && $user != "$AGENT" && $home == /* ]] || continue
+    if [[ -n $(sudo -n find "$home" -maxdepth 0 -mmin "+$STALE_MINUTES" 2>/dev/null) ]]; then
+      echo "Removing stale test user $user"
+      remove_user "$user" || true
+    fi
+  done < <(getent passwd)
 }
 
 # Every probe runs as the test user. A probe that should be denied but succeeds stops the job.
@@ -61,7 +81,8 @@ allowed() { local what=$1; shift; as_agent "$@" >/dev/null 2>&1 || fail "The tes
 
 create_agent() {
   : "${BOT_RUNTIME:?BOT_RUNTIME is required}"
-  remove_agent   # left behind by an interrupted job
+  remove_stale_users
+  remove_user "$AGENT" || fail "A test user named $AGENT already exists and could not be removed"
   sudo -n useradd --create-home --user-group --shell /bin/bash "$AGENT"
   local home; home=$(getent passwd "$AGENT" | cut -d: -f6)
   [[ $home == /* && $home != / ]] || fail "Unexpected home directory for $AGENT"
@@ -88,25 +109,40 @@ create_agent() {
   printf 'BOT_TEST_USER=%s\n' "$AGENT" >> "$GITHUB_ENV"
 }
 
+# True while PID is still this job's test server (pids can be reused; zombies don't count).
+is_server() {
+  grep -qa TestDeltaSharingServer "/proc/$1/cmdline" 2>/dev/null
+}
+
+# Returns 1 if a server process is still running afterwards.
 stop_server() {
   [[ -d $PRIVATE ]] || return 0
-  local name pid
+  local name pid i left=0 pids=()
   for name in launcher server; do
     [[ -s $PRIVATE/$name.pid ]] || continue
     pid=$(<"$PRIVATE/$name.pid")
-    [[ $pid =~ ^[0-9]+$ ]] || continue
-    # Only signal a process that is still the test server (pids can be reused).
-    grep -qa TestDeltaSharingServer "/proc/$pid/cmdline" 2>/dev/null || continue
+    [[ $pid =~ ^[0-9]+$ ]] && is_server "$pid" || continue
     if [[ $name == launcher ]]; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
     kill -KILL "$pid" 2>/dev/null || true
+    pids+=("$pid")
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    for i in 1 2 3 4 5 6 7 8 9 10; do is_server "$pid" || break; sleep 0.5; done
+    if is_server "$pid"; then left=1; fi
   done
   rm -rf "$PRIVATE"
+  if (( left )); then
+    echo "::error::The test server is still running; stop it on the runner."
+    return 1
+  fi
 }
 
 cleanup() {
-  remove_agent
-  if [[ -n ${BOT_RUNTIME:-} ]]; then stop_server; fi
+  local rc=0
+  remove_user "$AGENT" || rc=1
+  if [[ -n ${BOT_RUNTIME:-} ]]; then stop_server || rc=1; fi
   if [[ ${BOT_TOOLS:-} == /tmp/delta-sharing-bot-tools.* ]]; then rm -rf "$BOT_TOOLS"; fi
+  return "$rc"
 }
 
 case "${1:-}" in
