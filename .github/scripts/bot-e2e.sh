@@ -12,7 +12,7 @@ set -euo pipefail
 
 # One user per run, so jobs that share a host never touch each other's user.
 AGENT="dsbot-${GITHUB_RUN_ID:?GITHUB_RUN_ID is required}-${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is required}"
-STALE_MINUTES=360   # far longer than a job can run
+STALE_SECONDS=21600   # six hours: far longer than a job can run
 READY=DELTA_SHARING_TEST_SERVER_READY
 PRIVATE="${BOT_RUNTIME:-}/e2e"   # under BOT_RUNTIME, which only the job user can enter
 
@@ -64,11 +64,14 @@ remove_user() {
 }
 
 # Users left by jobs that never reached cleanup (for example a runner that was stopped).
+# Their age comes from the creation time create_agent records in the account's comment
+# field, which the test user cannot change.
 remove_stale_users() {
-  local user home
-  while IFS=: read -r user _ _ _ _ home _; do
-    [[ $user =~ ^dsbot-[0-9]+-[0-9]+$ && $user != "$AGENT" && $home == /* ]] || continue
-    if [[ -n $(sudo -n find "$home" -maxdepth 0 -mmin "+$STALE_MINUTES" 2>/dev/null) ]]; then
+  local user comment now; now=$(date +%s)
+  while IFS=: read -r user _ _ _ comment _; do
+    [[ $user =~ ^dsbot-[0-9]+-[0-9]+$ && $user != "$AGENT" ]] || continue
+    [[ $comment =~ created=([0-9]+)$ ]] || continue
+    if (( now - BASH_REMATCH[1] > STALE_SECONDS )); then
       echo "Removing stale test user $user"
       remove_user "$user" || true
     fi
@@ -83,7 +86,8 @@ create_agent() {
   : "${BOT_RUNTIME:?BOT_RUNTIME is required}"
   remove_stale_users
   remove_user "$AGENT" || fail "A test user named $AGENT already exists and could not be removed"
-  sudo -n useradd --create-home --user-group --shell /bin/bash "$AGENT"
+  sudo -n useradd --create-home --user-group --shell /bin/bash \
+    --comment "delta-sharing bot test user created=$(date +%s)" "$AGENT"
   local home; home=$(getent passwd "$AGENT" | cut -d: -f6)
   [[ $home == /* && $home != / ]] || fail "Unexpected home directory for $AGENT"
   sudo -n chmod 700 "$home"
