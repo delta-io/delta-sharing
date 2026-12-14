@@ -48,7 +48,8 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    no scheme or path. The workflow validates it and builds a full Model Serving
    endpoint. It must pair with the token and serve the pinned engine's configured
    review/second-review/judge models. Check actual cross-review completion, not
-   just the workflow's green status. No live cloud/storage test secrets are mapped.
+   just the workflow's green status. Engineer jobs give the cloud test secrets used
+   by Build and Test to one step only; see [Testing and limits](#testing-and-limits).
 3. Confirm the worker's access policy **before allowing any workflow to use it**,
    not merely before enabling the bot flags. Registration to a public repository
    makes runner access relevant to other workflows too; the bot flags and labels
@@ -66,7 +67,9 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    Node 22; engineer jobs also provision Java 8/17, uv and a job-local Rust
    toolchain for the native Python wrapper. Set optional variable
    `BOT_RUST_TOOLCHAIN` to a reviewed exact Rust version to pin it; otherwise the
-   setup action installs stable. No sudo installs are performed by bot jobs.
+   setup action installs stable. Bot jobs install no system packages. Engineer
+   jobs need passwordless `sudo` for `useradd`, `userdel`, `pkill`, `find` and
+   running commands as the test user they create, plus `flock`, `tar` and `xargs`.
    Dependency access must follow the approved registry policy. If egress requires
    a mirror, have maintainers adapt the job-local registry configuration without
    putting mirror credentials in agent-visible environments.
@@ -115,24 +118,44 @@ writer changing the workflow definition itself. Keep branch/runner protections.
 
 ## Testing and limits
 
-The engineer invokes a default-branch copy of `bot-test` installed into its venv.
-It selects Java 8 for server and Java 17 for client/Spark, and starts test/lint
-commands with an allowlisted environment via `env -i`. Model, GitHub and cloud
-credentials, credential-helper environment and arbitrary caller variables are
-not forwarded. Only required runtime/toolchain paths and locale settings survive;
-Git uses no global/system credential configuration and cannot prompt. The launcher
-accepts only targeted test/lint command shapes. Python uses
+`bot-test`, a default-branch copy of `.github/scripts/bot-test.sh` installed into
+the engine's venv, is the only command the engineer can run. It accepts targeted
+test and lint shapes and three read-only `git-*` views of the checkout.
+
+Tests and lint run code from the checkout, so they never run as the job user:
+
+- `bot-e2e.sh create-agent` creates an unprivileged user for the job, checks that
+  it has no `sudo` and cannot read the bot runtime or the test server's process and
+  files, and checks that it can run the toolchains. `cleanup` removes it.
+- Each `bot-test` run copies the checkout, without `.git`, into that user's home
+  and runs there as that user with a fixed environment (`env -i`). Nothing is
+  copied back. Model, GitHub and cloud credentials and caller variables are not
+  passed. Without that user, `bot-test` refuses to run tests.
+- Runs are serialized, and processes left by an earlier run are killed first.
+
+Integration (E2E) tests: `bot-e2e.sh start-server` starts the OpenSharing test
+server from the control checkout as the job user. It is the only step that gets
+the cloud test secrets, the same ones Build and Test uses, and they stay in that
+process and its private directory. Tests get only the server's recipient profile
+through `DELTA_SHARING_TEST_PROFILE`, so they read the shared test tables through
+short-lived signed URLs. Without the secrets no server starts and integration
+tests skip. Suites of the deprecated reference server (`server/`) read cloud
+storage directly and still cannot run in a bot job. `.github/tests` pins which
+step gets the secrets and the launcher's behavior.
+
+The launcher selects Java 8 for server and Java 17 for client/Spark. Python uses
 `uv run --frozen`; the repository lock is not changed. Scala client work needs
-both 2.12 and 2.13 verification. Some server suites still require cloud resources
-and must be reported blocked. Dependency downloads/native builds need network.
-Do not claim the full cloud integration matrix ran in a bot job.
+both 2.12 and 2.13 verification. The test user starts each job with empty caches,
+so the first run downloads and builds dependencies. A bot run covers the tests
+the bot selected, not the full CI matrix; review new or changed tests in bot PRs.
 
 The reviewer runs the installed engine using Python isolated imports from a
 trusted control checkout, while reading a separately checked-out PR SHA through
 `REVIEW_CONTENT_ROOT`. Engineer configuration/prompts also come from control,
 not the PR head. `.github`, `.bot`, `.claude`, licensing, release/version files
-and the uv lock are write-denied to engineer tools. These controls and credential
-scrubbing are defense in depth, not OS isolation of arbitrary test code.
+and the uv lock are write-denied to engineer tools. Those path rules and the
+engine's credential scrubbing are defense in depth; the separate test user is
+what isolates test code.
 
 Consumer read/write tokens are scoped to Delta Sharing and minted after bootstrap
 installation. The author uses a read-only token; after it finishes, a fresh token
@@ -151,11 +174,13 @@ operations. The current workflow therefore has a repo-scoped write token during
 the whole follow-up command. Contents write also permits more than updating the
 PR branch; it is not a branch-limited credential.
 
-The launcher's clean child environment is defense in depth, not protection from
-code inspecting the surrounding process, files or another job under the same
-account. Keep `BOT_ENGINEER_ENABLED` unset/false until maintainers approve an
-isolated execution arrangement and document any residual risk acceptance in the
-deployment review. **This PR does not record that acceptance or enable engineer.**
+Test code runs as the separate test user (see above), so it cannot read that
+token, the model token or the job user's files. The engine process itself still
+holds the token for the whole follow-up, and the test user shares the host and
+network with the job. Keep `BOT_ENGINEER_ENABLED` unset/false until maintainers
+approve this arrangement and record any residual risk acceptance in the
+deployment review. **Merging this integration does not record that acceptance or
+enable engineer.**
 A true read-only-agent/fresh-publisher split needs an engine API change and is not
 claimed by this consumer integration. Reviewer and learning activation do not
 constitute approval of engineer test execution.

@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,7 @@ spec = importlib.util.spec_from_file_location("bot_context", SCRIPTS / "bot-cont
 context = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(context)
 REPO = "example-owner/example-repo"
+CLOUD_SECRETS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AZURE_TEST_ACCOUNT_KEY", "GOOGLE_SERVICE_ACCOUNT_KEY")
 PR = {"state": "open", "draft": False,
       "head": {"sha": "a" * 40, "ref": "bot/test", "repo": {"full_name": REPO}},
       "base": {"sha": "b" * 40}, "labels": [{"name": "engineer-bot"}, {"name": "review-bot"}]}
@@ -398,11 +401,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("BOT_LEARNING_ENABLED", self.workflows["engineer-bot-learning.yml"]["jobs"]["bot"]["if"])
         self.assertFalse(yaml.safe_load((ROOT / ".bot/config.yaml").read_text())["retrospective"]["auto_merge_learning_pr"])
 
-    def test_no_live_cloud_credentials_are_mapped(self):
-        for workflow in self.workflows.values():
-            text = json.dumps(workflow)
-            for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AZURE_TEST_ACCOUNT_KEY", "GOOGLE_SERVICE_ACCOUNT_KEY"):
-                self.assertNotIn("secrets." + name, text)
+    def test_cloud_test_secrets_reach_only_the_test_server_step(self):
+        agent_steps = {"engineer-bot.yml": "Implement approved issue",
+                       "engineer-bot-followup.yml": "Address review feedback"}
+        for name, workflow in self.workflows.items():
+            steps = workflow["jobs"]["bot"]["steps"]
+            holders = [s["name"] for s in steps if any("secrets." + c in json.dumps(s) for c in CLOUD_SECRETS)]
+            with self.subTest(workflow=name):
+                if name not in agent_steps:
+                    self.assertEqual(holders, [])
+                    continue
+                self.assertEqual(holders, ["Start the E2E test server"])
+                names = [s["name"] for s in steps]
+                server, user, agent = (names.index(n) for n in (
+                    "Start the E2E test server", "Create the unprivileged test user", agent_steps[name]))
+                step = steps[server]
+                self.assertEqual(set(step["env"]), set(CLOUD_SECRETS))
+                self.assertEqual(step["run"], "bash bot-control/.github/scripts/bot-e2e.sh start-server")
+                self.assertNotIn("uses", step)
+                self.assertEqual(steps[user]["run"], "bash bot-control/.github/scripts/bot-e2e.sh create-agent")
+                self.assertNotIn("env", steps[user])
+                # Toolchains first, then server, then the test user, then anything holding a token.
+                self.assertLess(names.index("Provision test toolchains"), server)
+                self.assertEqual(user, server + 1)
+                tokens = [i for i, s in enumerate(steps)
+                          if s.get("uses", "").startswith("actions/create-github-app-token@")]
+                self.assertLess(user, min(tokens))
+                self.assertLess(user, agent)
+                cleanup = steps[agent + 1]
+                self.assertEqual(cleanup["name"], "Stop the E2E test server and remove the test user")
+                self.assertEqual(cleanup["run"], "bash bot-control/.github/scripts/bot-e2e.sh cleanup")
+                self.assertEqual(cleanup["if"], "always() && steps.context.outputs.eligible == 'true'")
+
+    def test_engineer_can_only_run_the_trusted_launcher(self):
+        config = yaml.safe_load((ROOT / ".bot/config.yaml").read_text())
+        self.assertEqual(config["bash_allowlist"], [["bot-test"]])
+        action = (ROOT / ".github/actions/setup-bot-tests/action.yml").read_text()
+        self.assertIn('install -m 700 "$SCRIPT_ROOT/bot-test.sh" "$BOT_RUNTIME/venv/bin/bot-test"', action)
+        # The Rust toolchain must be readable by the test user, so not under BOT_RUNTIME.
+        self.assertIn("printf 'CARGO_HOME=%s/cargo\\n' \"$tools\"", action)
+        self.assertNotIn('"$BOT_RUNTIME" >> "$GITHUB_ENV"', action)
 
     def test_all_bot_python_entrypoints_use_isolated_imports(self):
         for workflow in self.workflows.values():
@@ -433,62 +471,312 @@ class InstallBoundaryTests(unittest.TestCase):
                     self.assertIn("Do not pass", result.stderr)
 
 
+SUDO_STUB = r"""#!/bin/bash
+# Stand-in for sudo: records the call and runs "-u USER" commands as the current user.
+printf '%s\n' "$*" >> "$STUB_LOG"
+if [ "$1" = -n ] && [ "$2" = -u ]; then
+  [ "$4" = -H ] && [ "$5" = -- ] || exit 97
+  [ -z "${STUB_NO_USER:-}" ] || exit 1
+  shift 5
+  if [ -n "${STUB_DENY:-}" ] && [[ "$*" =~ $STUB_DENY ]]; then exit 1; fi
+  HOME="$STUB_AGENT_HOME" exec "$@"
+fi
+[ "$2" = pkill ] && exit 1
+exit 0
+"""
+ALLOWED_CHILD_ENV = {"CI", "HOME", "USER", "LOGNAME", "LANG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+                     "GIT_TERMINAL_PROMPT", "SPARK_LOCAL_IP", "PATH", "JAVA_HOME", "DELTA_SHARING_TEST_PROFILE",
+                     "PWD", "OLDPWD", "SHLVL", "_"}
+NOT_FORWARDED = ["DATABRICKS_TOKEN", "BOT_MODEL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "MODEL_ENDPOINT",
+                 "BOT_MODEL_HOST", "BOT_DATABRICKS_HOST", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "AWS_ACCESS_KEY_ID",
+                 "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AZURE_TEST_ACCOUNT_KEY",
+                 "GOOGLE_SERVICE_ACCOUNT_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PIP_INDEX_URL",
+                 "UNEXPECTED_CALLER_VARIABLE", "GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_1"]
+
+
+def running(pid: int) -> bool:
+    """True while the process exists and is not a zombie waiting to be reaped."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def write_script(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
 class TestLauncherTests(unittest.TestCase):
-    def test_every_launcher_path_uses_an_allowlisted_environment(self):
+    """bot-test.sh with a stand-in sudo: the "test user" is the current user with another HOME."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo, self.runtime, self.home = self.root / "repo", self.root / "runtime", self.root / "agent-home"
+        for d in (self.repo / "python", self.runtime, self.home, self.root / "rust"):
+            d.mkdir(parents=True)
+        record = ('#!/bin/bash\nprintf "%s\\n" "$PWD" "$*" > ' + shlex.quote(str(self.root / "args"))
+                  + "\n/usr/bin/env > " + shlex.quote(str(self.root / "env")) + "\n")
+        write_script(self.root / "bin/uv", record)
+        write_script(self.repo / "build/sbt", record)
+        write_script(self.root / "bin/sudo", SUDO_STUB)
+        write_script(self.root / "bin/rustup", f'#!/bin/sh\necho {shlex.quote(str(self.root / "rust/cargo"))}\n')
+        (self.repo / ".gitignore").write_text("target/\n")
+        (self.repo / "python/tracked.py").write_text("v1\n")
+        git = ["git", "-C", str(self.repo), "-c", "user.email=t@example.com", "-c", "user.name=t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "base"], check=True, capture_output=True)
+        self.env = {"PATH": f"{self.root / 'bin'}:{os.defpath}", "HOME": str(self.root / "job-home"),
+                    "REPO_ROOT": str(self.repo), "BOT_RUNTIME": str(self.runtime), "BOT_TEST_USER": "dsbot-test",
+                    "JAVA_HOME_8_X64": str(self.root / "jdk8"), "JAVA_HOME_17_X64": str(self.root / "jdk17"),
+                    "CARGO_HOME": str(self.root / "cargo"), "RUSTUP_HOME": str(self.root / "rustup"),
+                    "STUB_LOG": str(self.root / "sudo.log"), "STUB_AGENT_HOME": str(self.home),
+                    **{name: "not-forwarded" for name in NOT_FORWARDED}}
+
+    def run_launcher(self, *args, **env):
+        return subprocess.run(["bash", str(SCRIPTS / "bot-test.sh"), *args], env={**self.env, **env},
+                              capture_output=True, text=True)
+
+    def child_env(self):
+        return dict(line.split("=", 1) for line in (self.root / "env").read_text().splitlines())
+
+    def test_tests_run_as_the_test_user_on_a_copy_with_a_fixed_environment(self):
+        work = self.home / "work"
         cases = [
-            (["python-test", "delta_sharing/tests/test_protocol.py", "-k", "test_name"], "bin/uv", "python",
-             "run --frozen --python 3.11 dev/pytest delta_sharing/tests/test_protocol.py -k test_name", "17"),
-            (["python-lint"], "bin/uv", "python", "run --frozen --python 3.11 dev/lint-python", "17"),
-            (["scala-client-test", "SomeSuite"], "build/sbt", "", "client/testOnly SomeSuite", "17"),
-            (["scala-client212-test", "SomeSuite"], "build/sbt", "", "++2.12.18 client/testOnly SomeSuite", "17"),
-            (["scala-spark-test", "SomeSuite"], "build/sbt", "", "spark/testOnly SomeSuite", "17"),
-            (["scala-server-test", "SomeSuite"], "build/sbt", "", "server/testOnly SomeSuite", "8"),
+            (["python-test", "delta_sharing/tests/test_protocol.py", "-k", "test_name"], work / "python",
+             "run --frozen --python 3.11 dev/pytest delta_sharing/tests/test_protocol.py -k test_name", None),
+            (["python-lint"], work / "python", "run --frozen --python 3.11 dev/lint-python", None),
+            (["scala-client-test", "SomeSuite"], work, "client/testOnly SomeSuite", "17"),
+            (["scala-client212-test", "SomeSuite"], work, "++2.12.18 client/testOnly SomeSuite", "17"),
+            (["scala-spark-test", "SomeSuite"], work, "spark/testOnly SomeSuite", "17"),
+            (["scala-server-test", "SomeSuite"], work, "server/testOnly SomeSuite", "8"),
         ]
-        excluded = ["DATABRICKS_TOKEN", "BOT_MODEL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
-                    "MODEL_ENDPOINT", "BOT_MODEL_HOST", "BOT_DATABRICKS_HOST", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-                    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-                    "AZURE_TEST_ACCOUNT_KEY", "GOOGLE_SERVICE_ACCOUNT_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-                    "PIP_INDEX_URL", "UNEXPECTED_CALLER_VARIABLE", "GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_1"]
-        for args, executable, cwd, expected_args, java in cases:
-            with self.subTest(mode=args[0]), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / "python").mkdir()
-                (root / "bin").mkdir()
-                fake = root / executable
-                fake.parent.mkdir(exist_ok=True)
-                fake.write_text('#!/bin/bash\nprintf "%s\\n" "$PWD" "$*" > '
-                                + shlex.quote(str(root / "args")) + '\n/usr/bin/env > '
-                                + shlex.quote(str(root / "env")) + '\n')
-                fake.chmod(0o700)
-                env = {"PATH": str(root / "bin") + ":" + os.defpath, "HOME": str(root / "home"),
-                       "REPO_ROOT": tmp, "BOT_RUNTIME": tmp, "JAVA_HOME": str(root / "jdk17"),
-                       "JAVA_HOME_8_X64": str(root / "jdk8"), "JAVA_HOME_17_X64": str(root / "jdk17"),
-                       "CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup"),
-                       "RUSTUP_TOOLCHAIN": "stable", **{name: "not-forwarded" for name in excluded},
-                       "GIT_CONFIG_GLOBAL": str(root / "untrusted-config"), "GIT_CONFIG_NOSYSTEM": "0"}
-                result = subprocess.run(["bash", str(SCRIPTS / "bot-test.sh"), *args], env=env, capture_output=True)
+        for args, cwd, expected_args, java in cases:
+            with self.subTest(mode=args[0]):
+                (self.root / "sudo.log").unlink(missing_ok=True)
+                result = self.run_launcher(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((root / "args").read_text().splitlines(), [str(root / cwd), expected_args])
-                child = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
-                for name in excluded:
-                    self.assertNotIn(name, child)
-                for name in ("HOME", "REPO_ROOT", "BOT_RUNTIME", "JAVA_HOME_8_X64", "JAVA_HOME_17_X64",
-                             "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                    self.assertEqual(child[name], env[name])
-                self.assertEqual(child["JAVA_HOME"], str(root / ("jdk" + java)))
-                self.assertEqual(child["UV_CACHE_DIR"], str(root / "uv-cache"))
+                self.assertEqual((self.root / "args").read_text().splitlines(), [str(cwd), expected_args])
+                child = self.child_env()
+                self.assertLessEqual(set(child), ALLOWED_CHILD_ENV)
+                self.assertEqual(child["HOME"], str(self.home))
+                self.assertEqual(child["USER"], "dsbot-test")
+                self.assertEqual(child["GIT_CONFIG_GLOBAL"], "/dev/null")
                 self.assertEqual(child["SPARK_LOCAL_IP"], "127.0.0.1")
+                path = child["PATH"].split(":")
+                self.assertIn(str(self.root / "bin"), path)       # where uv was found
+                self.assertIn(str(self.root / "rust"), path)      # the resolved Rust toolchain
+                self.assertNotIn(str(self.runtime), child["PATH"])
+                if java:
+                    self.assertEqual(child["JAVA_HOME"], str(self.root / ("jdk" + java)))
+                    self.assertEqual(path[0], str(self.root / ("jdk" + java) / "bin"))
+                else:
+                    self.assertNotIn("JAVA_HOME", child)
+                calls = (self.root / "sudo.log").read_text().splitlines()
+                self.assertEqual(calls[1], "-n pkill -KILL -u dsbot-test")
+                self.assertTrue(all(c.startswith("-n -u dsbot-test -H -- ") for c in calls if "pkill" not in c))
+
+    def test_copy_leaves_out_git_and_ignored_files_and_follows_deletions(self):
+        work = self.home / "work"
+        (self.repo / "new.py").write_text("untracked\n")
+        (self.repo / "target").mkdir()
+        (self.repo / "target/ignored").write_text("x\n")
+        self.assertEqual(self.run_launcher("python-lint").returncode, 0)
+        self.assertEqual((work / "python/tracked.py").read_text(), "v1\n")
+        self.assertEqual((work / "new.py").read_text(), "untracked\n")
+        self.assertTrue(os.access(work / "build/sbt", os.X_OK))
+        self.assertFalse((work / ".git").exists())
+        self.assertFalse((work / "target").exists())
+        # A build output in the copy survives; an edit and a deletion in the checkout follow.
+        (work / "target").mkdir()
+        (work / "target/built").write_text("kept\n")
+        (work / "python/tracked.py").write_text("changed by a test\n")
+        (self.repo / "python/tracked.py").write_text("v2\n")
+        (self.repo / "new.py").unlink()
+        self.assertEqual(self.run_launcher("python-lint").returncode, 0)
+        self.assertEqual((work / "python/tracked.py").read_text(), "v2\n")
+        self.assertFalse((work / "new.py").exists())
+        self.assertEqual((work / "target/built").read_text(), "kept\n")
+        # Nothing comes back into the checkout.
+        self.assertFalse((self.repo / "target/built").exists())
+
+    def test_profile_reaches_tests_only_when_the_server_started(self):
+        self.assertEqual(self.run_launcher("python-lint").returncode, 0)
+        self.assertNotIn("DELTA_SHARING_TEST_PROFILE", self.child_env())
+        (self.runtime / "e2e").mkdir()
+        (self.runtime / "e2e/profile.share").write_text('{"endpoint": "https://localhost:12345/"}')
+        self.assertEqual(self.run_launcher("python-lint").returncode, 0)
+        staged = self.home / "e2e-profile.share"
+        self.assertEqual(self.child_env()["DELTA_SHARING_TEST_PROFILE"], str(staged))
+        self.assertEqual(staged.read_text(), '{"endpoint": "https://localhost:12345/"}')
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+
+    def test_refuses_to_run_tests_without_a_separate_user(self):
+        import getpass
+        current = re.sub(r"[^a-z0-9_-]", "", getpass.getuser().lower()) or "x"
+        write_script(self.root / "bin/id", f"#!/bin/sh\necho {current}\n")
+        for env in ({"BOT_TEST_USER": ""}, {"BOT_TEST_USER": current}, {"BOT_TEST_USER": "root"},
+                    {"BOT_TEST_USER": "bad name"}, {"STUB_NO_USER": "1"}):
+            with self.subTest(env=env):
+                result = self.run_launcher("python-test", "delta_sharing/tests/test_protocol.py", **env)
+                self.assertEqual(result.returncode, 2)
+                self.assertRegex(result.stderr, "refusing to run tests as the job user|separate unprivileged user")
+                self.assertFalse((self.root / "args").exists())
+                self.assertFalse((self.home / "work").exists())
+
+    def test_git_views_use_fixed_arguments(self):
+        write_script(self.root / "bin/git", '#!/bin/bash\nprintf "%s\\n" "$*" > '
+                     + shlex.quote(str(self.root / "git-args")) + "\n/usr/bin/env > "
+                     + shlex.quote(str(self.root / "env")) + "\n")
+        prefix = f"-C {self.repo} --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+        cases = [(["git-status"], "status --short --branch"),
+                 (["git-diff"], "diff --no-ext-diff --no-textconv HEAD"),
+                 (["git-diff", "--stat"], "diff --no-ext-diff --no-textconv HEAD --stat"),
+                 (["git-diff", "--stat", "python/delta_sharing/reader.py"],
+                  "diff --no-ext-diff --no-textconv HEAD --stat -- python/delta_sharing/reader.py"),
+                 (["git-log"], "log -n 20 --no-ext-diff --date=short --format=%h %ad %s")]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                result = self.run_launcher(*args, BOT_TEST_USER="")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / "git-args").read_text().strip(), prefix + expected)
+                child = self.child_env()
                 self.assertEqual(child["GIT_CONFIG_GLOBAL"], "/dev/null")
                 self.assertEqual(child["GIT_CONFIG_NOSYSTEM"], "1")
-                self.assertEqual(child["GIT_TERMINAL_PROMPT"], "0")
+                for name in NOT_FORWARDED:
+                    self.assertNotIn(name, child)
+        (self.root / "git-args").unlink()
+        for args in (["git-status", "--short"], ["git-log", "-p"], ["git-diff", "--output=/tmp/x"],
+                     ["git-diff", "-c"], ["git-diff", "../outside"], ["git-diff", "/etc/passwd"],
+                     ["git-diff", "a", "b"], ["git-diff", "--stat", "--stat"], ["git", "status"]):
+            with self.subTest(rejected=args):
+                self.assertEqual(self.run_launcher(*args).returncode, 2)
+                self.assertFalse((self.root / "git-args").exists())
 
     def test_rejects_unrecognized_commands_and_path_escape(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "REPO_ROOT": tmp, "BOT_RUNTIME": tmp}
-            for args in (["shell"], ["python-test", "../../outside.py"], ["scala-client-test", "Suite;id"]):
-                with self.subTest(args=args):
-                    result = subprocess.run(["bash", str(SCRIPTS / "bot-test.sh"), *args], env=env, capture_output=True)
-                    self.assertNotEqual(result.returncode, 0)
+        for args in (["shell"], ["python-test", "../../outside.py"], ["python-test", "delta_sharing/tests/test_a.py", "-x"],
+                     ["python-lint", "extra"], ["scala-client-test", "Suite;id"], ["scala-client-test", "A", "B"]):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.run_launcher(*args).returncode, 0)
+                self.assertFalse((self.root / "args").exists())
+                self.assertFalse((self.root / "sudo.log").exists())
+
+
+SBT_STUB = r"""#!/bin/bash
+# Stand-in test server: "opensharingTestServer/runMain <class> PIDFILE PROFILE".
+read -r _ _ pidfile profile <<< "$1"
+[ -z "${STUB_SERVER_FAILS:-}" ] || { echo "boom"; exit 1; }
+echo $$ > "$pidfile"
+echo '{"endpoint": "https://localhost:12345/"}' > "$profile"
+printf '%s' "$GOOGLE_SERVICE_ACCOUNT_KEY" > "$GOOGLE_APPLICATION_CREDENTIALS"
+echo "java=$JAVA_HOME region=$AWS_REGION"
+echo DELTA_SHARING_TEST_SERVER_READY
+sleep 300 &
+wait
+"""
+
+
+class E2eSupportTests(unittest.TestCase):
+    """bot-e2e.sh with stand-ins for sbt, sudo and getent."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.runtime, self.home = self.root / "runtime", self.root / "agent-home"
+        self.runtime.mkdir(mode=0o700)
+        self.home.mkdir()
+        write_script(self.root / "ws/bot-control/build/sbt", SBT_STUB)
+        write_script(self.root / "bin/sudo", SUDO_STUB)
+        write_script(self.root / "bin/getent", f"#!/bin/sh\necho 'dsbot-agent:x:1500:1500::{self.home}:/bin/bash'\n")
+        for tool in ("uv", "cargo", "jdk8/bin/java", "jdk17/bin/java"):
+            write_script(self.root / "tools" / tool, "#!/bin/sh\nexit 0\n")
+        write_script(self.root / "bin/uv", "#!/bin/sh\nexit 0\n")
+        write_script(self.root / "bin/rustup", f'#!/bin/sh\necho {shlex.quote(str(self.root / "tools/cargo"))}\n')
+        self.env = {"PATH": f"{self.root / 'bin'}:{os.defpath}", "HOME": str(self.root),
+                    "BOT_RUNTIME": str(self.runtime), "GITHUB_WORKSPACE": str(self.root / "ws"),
+                    "GITHUB_ENV": str(self.root / "github-env"), "E2E_SERVER_START_TIMEOUT": "20",
+                    "JAVA_HOME_8_X64": str(self.root / "tools/jdk8"), "JAVA_HOME_17_X64": str(self.root / "tools/jdk17"),
+                    "STUB_LOG": str(self.root / "sudo.log"), "STUB_AGENT_HOME": str(self.home)}
+        self.secrets = {"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret",
+                        "AZURE_TEST_ACCOUNT_KEY": "azure", "GOOGLE_SERVICE_ACCOUNT_KEY": '{"private_key": "k"}'}
+
+    def run_step(self, step, **env):
+        return subprocess.run(["bash", str(SCRIPTS / "bot-e2e.sh"), step], env={**self.env, **env},
+                              capture_output=True, text=True)
+
+    def test_without_secrets_no_server_starts(self):
+        result = self.run_step("start-server")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("integration tests will skip", result.stdout)
+        self.assertFalse((self.runtime / "e2e").exists())
+
+    def test_server_files_are_private_and_cleanup_stops_it(self):
+        tools = Path(tempfile.mkdtemp(prefix="delta-sharing-bot-tools.", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, tools, True)
+        result = self.run_step("start-server", **self.secrets)
+        private = self.runtime / "e2e"
+        pid = int((private / "server.pid").read_text())
+        self.addCleanup(lambda: subprocess.run(["pkill", "-KILL", "-g", str(pid)], capture_output=True))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+        for name in ("server.log", "server.pid", "launcher.pid", "profile.share", "gcp-key.json"):
+            self.assertEqual((private / name).stat().st_mode & 0o777, 0o600, name)
+        self.assertEqual((private / "gcp-key.json").read_text(), self.secrets["GOOGLE_SERVICE_ACCOUNT_KEY"])
+        self.assertIn(f"java={self.root / 'tools/jdk17'} region=us-west-2", (private / "server.log").read_text())
+        self.assertFalse((self.root / "github-env").exists())
+        for secret in self.secrets.values():
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertTrue(running(pid))
+        result = self.run_step("cleanup", BOT_TOOLS=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(private.exists())
+        self.assertFalse(tools.exists())
+        for _ in range(20):
+            if not running(pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(running(pid))
+        # Safe to repeat, and never removes a tools path it didn't create.
+        self.assertEqual(self.run_step("cleanup", BOT_TOOLS=str(self.root / "ws")).returncode, 0)
+        self.assertTrue((self.root / "ws").exists())
+        self.assertEqual(self.run_step("cleanup", BOT_RUNTIME="").returncode, 0)
+
+    def test_failed_server_start_fails_the_step(self):
+        result = self.run_step("start-server", STUB_SERVER_FAILS="1", **self.secrets)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not become ready", result.stdout)
+
+    def test_test_user_is_announced_only_after_every_check_passes(self):
+        (self.runtime / "e2e").mkdir()
+        (self.runtime / "e2e/server.pid").write_text("4242\n")
+        must_deny = "^(sudo -n true|ls |cat /proc/4242/environ|kill -0 4242)"
+        result = self.run_step("create-agent", STUB_DENY=must_deny)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "github-env").read_text(), "BOT_TEST_USER=dsbot-agent\n")
+        calls = (self.root / "sudo.log").read_text().splitlines()
+        self.assertEqual(calls[0], "-n useradd --create-home --user-group --shell /bin/bash dsbot-agent")
+        self.assertEqual(calls[1], f"-n chmod 700 {self.home}")
+        probes = [c.removeprefix("-n -u dsbot-agent -H -- ") for c in calls[2:]]
+        self.assertEqual(probes, ["sudo -n true", f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
+                                  "cat /proc/4242/environ", "kill -0 4242",
+                                  f"{self.root / 'tools/jdk17/bin/java'} -version",
+                                  f"{self.root / 'tools/jdk8/bin/java'} -version",
+                                  f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version"])
+        # Any check that should be denied but succeeds, or a missing toolchain, stops the job.
+        for deny, message in (("^(ls |cat |kill )", "isolation check failed: sudo"),
+                              ("^(sudo -n true|cat |kill )", "isolation check failed: reading the bot runtime"),
+                              (must_deny + "|cargo", "cannot run cargo")):
+            with self.subTest(deny=deny):
+                (self.root / "github-env").unlink(missing_ok=True)
+                result = self.run_step("create-agent", STUB_DENY=deny)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stdout)
+                self.assertFalse((self.root / "github-env").exists())
 
 
 if __name__ == "__main__":

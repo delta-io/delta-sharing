@@ -27,7 +27,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
-    timeout-minutes: 60
+    timeout-minutes: 90
     concurrency:
       group: engineer-issue-${{ github.event.issue.number || inputs.issue_number }}
       cancel-in-progress: false
@@ -69,6 +69,19 @@ jobs:
       with:
         rust-toolchain: ${{ vars.BOT_RUST_TOOLCHAIN || 'stable' }}
       if: steps.context.outputs.eligible == 'true'
+    - name: Start the E2E test server
+      # The only step that receives the cloud test secrets. They stay in the server
+      # process; tests only get a recipient profile for it (see .bot/README.md).
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        AZURE_TEST_ACCOUNT_KEY: ${{ secrets.AZURE_TEST_ACCOUNT_KEY }}
+        GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+      run: bash bot-control/.github/scripts/bot-e2e.sh start-server
+      if: steps.context.outputs.eligible == 'true'
+    - name: Create the unprivileged test user
+      run: bash bot-control/.github/scripts/bot-e2e.sh create-agent
+      if: steps.context.outputs.eligible == 'true'
     - name: Mint consumer read-only token
       id: read-token
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
@@ -98,6 +111,9 @@ jobs:
           --user-prompt "$GITHUB_WORKSPACE/bot-control/.bot/prompts/engineer/user.md" \
           --flow "$FLOW"
       if: steps.context.outputs.eligible == 'true'
+    - name: Stop the E2E test server and remove the test user
+      run: bash bot-control/.github/scripts/bot-e2e.sh cleanup
+      if: always() && steps.context.outputs.eligible == 'true'
     - name: Mint consumer write token
       id: app-token
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc

@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# End-to-end test support for the engineer jobs. Run only from the default-branch
+# control checkout, as the job user.
+#
+#   start-server  Start the OpenSharing test server. The only step that receives the
+#                 cloud test secrets; they stay in the server process.
+#   create-agent  Create the unprivileged user that bot-test runs tests as, and check
+#                 that it can use the test toolchains but not the job user's files.
+#   cleanup       Remove that user and stop the server. Safe to run more than once.
+set -euo pipefail
+
+AGENT=dsbot-agent
+READY=DELTA_SHARING_TEST_SERVER_READY
+PRIVATE="${BOT_RUNTIME:-}/e2e"   # under BOT_RUNTIME, which only the job user can enter
+
+fail() { printf '::error::%s\n' "$*"; exit 1; }
+as_agent() { sudo -n -u "$AGENT" -H -- "$@"; }
+
+start_server() {
+  if [[ -z ${AWS_ACCESS_KEY_ID:-} ]]; then
+    echo "::notice::Cloud test secrets are not configured: no test server, integration tests will skip."
+    return 0
+  fi
+  [[ $PRIVATE != *[[:space:]]* ]] || fail "BOT_RUNTIME must not contain whitespace"
+  umask 077
+  mkdir -p "$PRIVATE"
+  # The server writes this credential file itself; keep it in the private directory.
+  export GOOGLE_APPLICATION_CREDENTIALS="$PRIVATE/gcp-key.json"
+  export AWS_REGION="${AWS_REGION:-us-west-2}" AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-2}"
+  export JAVA_HOME="${JAVA_HOME_17_X64:?Java 17 must be provisioned before the test server}"
+  export PATH="$JAVA_HOME/bin:$PATH"
+  cd "${GITHUB_WORKSPACE:?}/bot-control"
+  setsid nohup ./build/sbt \
+    "opensharingTestServer/runMain io.delta.sharing.server.TestDeltaSharingServer $PRIVATE/server.pid $PRIVATE/profile.share" \
+    > "$PRIVATE/server.log" 2>&1 < /dev/null &
+  local launcher=$! waited=0 limit=${E2E_SERVER_START_TIMEOUT:-900}
+  echo "$launcher" > "$PRIVATE/launcher.pid"
+  until grep -q "$READY" "$PRIVATE/server.log" 2>/dev/null; do
+    if ! kill -0 "$launcher" 2>/dev/null || (( waited >= limit )); then
+      tail -n 30 "$PRIVATE/server.log" || true
+      fail "The test server did not become ready (waited ${waited}s)"
+    fi
+    sleep 2; waited=$((waited + 2))
+  done
+  [[ -s $PRIVATE/profile.share ]] || fail "The test server wrote no recipient profile"
+  echo "Test server is ready after ${waited}s"
+}
+
+remove_agent() {
+  id -u "$AGENT" >/dev/null 2>&1 || return 0
+  sudo -n pkill -KILL -u "$AGENT" || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$AGENT" >/dev/null 2>&1 || break; sleep 0.5; done
+  sudo -n find /tmp /var/tmp -xdev -user "$AGENT" -delete 2>/dev/null || true
+  sudo -n userdel --remove "$AGENT" || echo "::warning::Could not remove the test user $AGENT"
+}
+
+# Every probe runs as the test user. A probe that should be denied but succeeds stops the job.
+denied() { local what=$1; shift; if as_agent "$@" >/dev/null 2>&1; then fail "Test user isolation check failed: $what"; fi; echo "ok: $what is denied"; }
+allowed() { local what=$1; shift; as_agent "$@" >/dev/null 2>&1 || fail "The test user cannot $what"; echo "ok: can $what"; }
+
+create_agent() {
+  : "${BOT_RUNTIME:?BOT_RUNTIME is required}"
+  remove_agent   # left behind by an interrupted job
+  sudo -n useradd --create-home --user-group --shell /bin/bash "$AGENT"
+  local home; home=$(getent passwd "$AGENT" | cut -d: -f6)
+  [[ $home == /* && $home != / ]] || fail "Unexpected home directory for $AGENT"
+  sudo -n chmod 700 "$home"
+
+  denied "sudo" sudo -n true
+  denied "reading the bot runtime" ls "$BOT_RUNTIME"
+  denied "reading the test server's files" ls "$PRIVATE"
+  if [[ -s $PRIVATE/server.pid ]]; then
+    local pid; pid=$(<"$PRIVATE/server.pid")
+    [[ $pid =~ ^[0-9]+$ ]] || fail "Unexpected test server pid"
+    denied "reading the test server's environment" cat "/proc/$pid/environ"
+    denied "signalling the test server" kill -0 "$pid"
+  fi
+  allowed "run Java 17" "${JAVA_HOME_17_X64:?}/bin/java" -version
+  allowed "run Java 8" "${JAVA_HOME_8_X64:?}/bin/java" -version
+  allowed "run uv" "$(command -v uv)" --version
+  allowed "run cargo" "$(rustup which cargo)" --version
+
+  printf 'BOT_TEST_USER=%s\n' "$AGENT" >> "$GITHUB_ENV"
+}
+
+stop_server() {
+  [[ -d $PRIVATE ]] || return 0
+  local name pid
+  for name in launcher server; do
+    [[ -s $PRIVATE/$name.pid ]] || continue
+    pid=$(<"$PRIVATE/$name.pid")
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    # Only signal a process that is still the test server (pids can be reused).
+    grep -qa TestDeltaSharingServer "/proc/$pid/cmdline" 2>/dev/null || continue
+    if [[ $name == launcher ]]; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+  rm -rf "$PRIVATE"
+}
+
+cleanup() {
+  remove_agent
+  if [[ -n ${BOT_RUNTIME:-} ]]; then stop_server; fi
+  if [[ ${BOT_TOOLS:-} == /tmp/delta-sharing-bot-tools.* ]]; then rm -rf "$BOT_TOOLS"; fi
+}
+
+case "${1:-}" in
+  start-server) : "${BOT_RUNTIME:?BOT_RUNTIME is required}"; start_server ;;
+  create-agent) create_agent ;;
+  cleanup) cleanup ;;
+  *) echo "Usage: bot-e2e.sh start-server|create-agent|cleanup" >&2; exit 2 ;;
+esac

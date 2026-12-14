@@ -22,8 +22,15 @@ runs:
     - name: Isolate the native Python build toolchain
       shell: bash
       run: |
-        printf 'CARGO_HOME=%s/cargo\n' "$BOT_RUNTIME" >> "$GITHUB_ENV"
-        printf 'RUSTUP_HOME=%s/rustup\n' "$BOT_RUNTIME" >> "$GITHUB_ENV"
+        # Outside BOT_RUNTIME so the unprivileged test user can read the toolchain.
+        # Nothing secret goes here; bot-e2e.sh cleanup removes it.
+        tools=$(mktemp -d /tmp/delta-sharing-bot-tools.XXXXXXXX)
+        chmod 755 "$tools"
+        {
+          printf 'BOT_TOOLS=%s\n' "$tools"
+          printf 'CARGO_HOME=%s/cargo\n' "$tools"
+          printf 'RUSTUP_HOME=%s/rustup\n' "$tools"
+        } >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action, pinned commit
       with:
         toolchain: ${{ inputs.rust-toolchain }}
