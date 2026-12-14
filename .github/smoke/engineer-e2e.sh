@@ -65,9 +65,9 @@ PY
   grep -E "Tests: succeeded" "$out" || true
   has "Tests: succeeded [1-9][0-9]*, failed 0"
 else
-  expect 0 bot-test python-test delta_sharing/tests/test_protocol.py
-  has "passed"
   expect 0 bot-test scala-client-test '*DeltaSharingFileProfileProviderSuite'
   has "Tests: succeeded [1-9][0-9]*, failed 0"
+  expect 0 bot-test python-test delta_sharing/tests/test_protocol.py
+  has "passed"
 fi
 echo "SMOKE PASSED ($mode)"
