@@ -432,6 +432,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(cleanup["name"], "Stop the E2E test server and remove the test user")
                 self.assertEqual(cleanup["run"], "bash bot-control/.github/scripts/bot-e2e.sh cleanup")
                 self.assertEqual(cleanup["if"], "always() && steps.context.outputs.eligible == 'true'")
+                if name == "engineer-bot.yml":
+                    # A cleanup failure must not block publishing, but must still fail the job.
+                    self.assertEqual((cleanup["id"], cleanup["continue-on-error"]), ("cleanup", "true"))
+                    self.assertEqual(steps[-1]["if"], "always() && steps.cleanup.outcome == 'failure'")
+                    self.assertIn("exit 1", steps[-1]["run"])
+                else:
+                    self.assertNotIn("continue-on-error", cleanup)
+                    self.assertIs(cleanup, steps[-1])
 
     def test_engineer_can_only_run_the_trusted_launcher(self):
         config = yaml.safe_load((ROOT / ".bot/config.yaml").read_text())
@@ -630,6 +638,15 @@ class TestLauncherTests(unittest.TestCase):
         self.assertEqual(staged.read_text(), '{"endpoint": "https://localhost:12345/"}')
         self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
 
+    def test_a_run_does_not_start_while_earlier_processes_remain(self):
+        write_script(self.root / "bin/pgrep", "#!/bin/sh\nexit 0\n")   # "still running"
+        result = self.run_launcher("scala-client-test", "SomeSuite")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("still running", result.stderr)
+        self.assertFalse((self.root / "args").exists())
+        kills = [c for c in (self.root / "sudo.log").read_text().splitlines() if "pkill" in c]
+        self.assertEqual(kills, ["-n pkill -KILL -u dsbot-test"] * 10)
+
     def test_python_runs_report_a_missing_c_compiler(self):
         result = self.run_launcher("python-lint", STUB_DENY="command -v cc")
         self.assertEqual(result.returncode, 3)
@@ -696,7 +713,7 @@ read -r _ _ pidfile profile <<< "$1"
 echo $$ > "$pidfile"
 echo '{"endpoint": "https://localhost:12345/"}' > "$profile"
 printf '%s' "$GOOGLE_SERVICE_ACCOUNT_KEY" > "$GOOGLE_APPLICATION_CREDENTIALS"
-echo "java=$JAVA_HOME region=$AWS_REGION"
+echo "java=$JAVA_HOME region=$AWS_REGION options=$JAVA_TOOL_OPTIONS"
 echo DELTA_SHARING_TEST_SERVER_READY
 sleep 300 &
 wait
@@ -765,7 +782,9 @@ class E2eSupportTests(unittest.TestCase):
         for name in ("server.log", "server.pid", "launcher.pid", "profile.share", "gcp-key.json"):
             self.assertEqual((private / name).stat().st_mode & 0o777, 0o600, name)
         self.assertEqual((private / "gcp-key.json").read_text(), self.secrets["GOOGLE_SERVICE_ACCOUNT_KEY"])
-        self.assertIn(f"java={self.root / 'tools/jdk17'} region=us-west-2", (private / "server.log").read_text())
+        self.assertIn(f"java={self.root / 'tools/jdk17'} region=us-west-2 options=-Djava.io.tmpdir={private / 'tmp'}\n",
+                      (private / "server.log").read_text())
+        self.assertEqual((private / "tmp").stat().st_mode & 0o777, 0o700)
         self.assertFalse((self.root / "github-env").exists())
         for secret in self.secrets.values():
             self.assertNotIn(secret, result.stdout + result.stderr)
@@ -842,6 +861,11 @@ class E2eSupportTests(unittest.TestCase):
         self.passwd.write_text(self.passwd.read_text() + "".join(
             f"{name}:x:1600:1600:{comment}:/home/{name}:/bin/bash\n" for name, comment in others.items()))
         (self.root / "users").write_text("".join(f"{name}\n" for name in others))
+        tools = [Path(tempfile.mkdtemp(prefix="delta-sharing-bot-tools.", dir="/tmp")) for _ in range(2)]
+        for d in tools:
+            self.addCleanup(shutil.rmtree, d, True)
+        (tools[0] / "cargo").mkdir()
+        os.utime(tools[0], (old, old))                                              # stale: removed
         result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|/bin/sh -c test |test -r |cat |kill )")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Removing stale test user dsbot-77-1", result.stdout)
@@ -849,6 +873,7 @@ class E2eSupportTests(unittest.TestCase):
         self.assertEqual(removed, ["dsbot-77-1"])
         self.assertEqual((self.root / "users").read_text().split(),
                          ["dsbot-88-2", "dsbot-99-1", "dsbot-agent", "postgres", self.agent])
+        self.assertEqual([d.exists() for d in tools], [False, True])
 
     def test_cleanup_fails_when_the_test_user_cannot_be_removed(self):
         (self.runtime / "e2e").mkdir()

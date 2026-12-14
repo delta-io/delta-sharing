@@ -28,7 +28,10 @@ start_server() {
   fi
   [[ $PRIVATE != *[[:space:]]* ]] || fail "BOT_RUNTIME must not contain whitespace"
   umask 077
-  mkdir -p "$PRIVATE"
+  mkdir -p "$PRIVATE/tmp"
+  # Everything the server writes, including its temporary files, stays in the private
+  # directory, which cleanup removes.
+  export JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$PRIVATE/tmp"
   # The server writes this credential file itself; keep it in the private directory.
   export GOOGLE_APPLICATION_CREDENTIALS="$PRIVATE/gcp-key.json"
   export AWS_REGION="${AWS_REGION:-us-west-2}" AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-2}"
@@ -76,10 +79,13 @@ remove_user() {
   fi
 }
 
-# Users left by jobs that never reached cleanup (for example a runner that was stopped).
-# Their age comes from the creation time create_agent records in the account's comment
+# What jobs that never reached cleanup left behind (for example a runner that was stopped).
+# A user's age comes from the creation time create_agent records in the account's comment
 # field, which the test user cannot change.
-remove_stale_users() {
+remove_stale_leftovers() {
+  # Toolchain directories of such jobs (see setup-bot-tests); they belong to the job user.
+  find /tmp -maxdepth 1 -name 'delta-sharing-bot-tools.*' -user "$(id -un)" \
+    -mmin "+$((STALE_SECONDS / 60))" -exec rm -rf {} + 2>/dev/null || true
   local user comment now; now=$(date +%s)
   while IFS=: read -r user _ _ _ comment _; do
     [[ $user =~ ^dsbot-[0-9]+-[0-9]+$ && $user != "$AGENT" ]] || continue
@@ -99,7 +105,7 @@ allowed() { local what=$1; shift; as_agent "$@" >/dev/null 2>&1 || fail "The tes
 
 create_agent() {
   : "${BOT_RUNTIME:?BOT_RUNTIME is required}"
-  remove_stale_users
+  remove_stale_leftovers
   remove_user "$AGENT" || fail "A test user named $AGENT already exists and could not be removed"
   sudo -n useradd --create-home --user-group --shell /bin/bash \
     --comment "delta-sharing bot test user created=$(date +%s)" "$AGENT"

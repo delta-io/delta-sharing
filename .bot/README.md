@@ -134,14 +134,17 @@ Tests and lint run code from the checkout, so they never run as the job user:
   process or the runner's registration key, and checks that it can run the
   toolchains. The workspace holds only public checkouts without credentials.
   `cleanup` removes it and fails the job if the user, its processes or the test
-  server remain. Users left by jobs that never reached cleanup are removed by a
-  later job once they are six hours old, by the creation time recorded in the
-  account's comment field.
+  server remain. In the author workflow that failure is reported at the end of the
+  job, so it does not block publishing. Users and toolchain directories left by
+  jobs that never reached cleanup are removed by a later job once they are six
+  hours old; a user's age is the creation time recorded in the account's comment
+  field.
 - Each `bot-test` run copies the checkout, without `.git`, into that user's home
   and runs there as that user with a fixed environment (`env -i`). Nothing is
   copied back. Model, GitHub and cloud credentials and caller variables are not
   passed. Without that user, `bot-test` refuses to run tests.
-- Runs are serialized, and processes left by an earlier run are killed first.
+- Runs are serialized. Processes left by an earlier run are killed first, and a
+  run does not start while any remain.
 
 Integration (E2E) tests: `bot-e2e.sh start-server` starts the OpenSharing test
 server from the control checkout as the job user. It is the only step that gets

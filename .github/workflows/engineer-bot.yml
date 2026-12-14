@@ -112,6 +112,9 @@ jobs:
           --flow "$FLOW"
       if: steps.context.outputs.eligible == 'true'
     - name: Stop the E2E test server and remove the test user
+      id: cleanup
+      # Publishing does not depend on this; the last step fails the job if it failed.
+      continue-on-error: true
       run: bash bot-control/.github/scripts/bot-e2e.sh cleanup
       if: always() && steps.context.outputs.eligible == 'true'
     - name: Mint consumer write token
@@ -179,3 +182,8 @@ jobs:
           printf '\nChanges were proposed locally, but no PR URL was returned. Publishing needs attention.\n' >> "$body"
         fi
         gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+    - name: Fail if the test user or server could not be removed
+      run: |
+        echo "::error::The E2E cleanup step failed: see its log and clean up the runner."
+        exit 1
+      if: always() && steps.cleanup.outcome == 'failure'

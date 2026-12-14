@@ -84,6 +84,17 @@ stage_profile() {
   agent_env+=(DELTA_SHARING_TEST_PROFILE="$agent_home/e2e-profile.share")
 }
 
+# Nothing of the test user may still be running when a run starts.
+stop_leftovers() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sudo -n pkill -KILL -u "$agent" || true   # exits 1 when there is nothing to kill
+    pgrep -u "$agent" > /dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  die "Processes of the test user from an earlier run are still running: not starting another run"
+}
+
 # run_as_agent JAVA_HOME SUBDIR CMD... (JAVA_HOME is empty for the Python modes)
 run_as_agent() {
   local java_home=$1 subdir=$2 rc=0; shift 2
@@ -92,7 +103,7 @@ run_as_agent() {
   # One run at a time, and nothing left over from an earlier run.
   exec 9> "$BOT_RUNTIME/agent-sync/lock"
   flock 9
-  sudo -n pkill -KILL -u "$agent" || true
+  stop_leftovers
   build_agent_env "$java_home"
   # Python runs build the native wrapper first, which needs a C compiler on the runner.
   if [[ -z $java_home ]] && ! as_agent "$agent_home" /bin/sh -c 'command -v cc' > /dev/null 2>&1; then
