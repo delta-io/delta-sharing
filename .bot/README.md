@@ -130,7 +130,8 @@ Tests and lint run code from the checkout, so they never run as the job user:
   server's process and files, and checks that it can run the toolchains.
   `cleanup` removes it and fails the job if the user, its processes or the test
   server remain. Users left by jobs that never reached cleanup are removed by a
-  later job once they are six hours old.
+  later job once they are six hours old, by the creation time recorded in the
+  account's comment field.
 - Each `bot-test` run copies the checkout, without `.git`, into that user's home
   and runs there as that user with a fixed environment (`env -i`). Nothing is
   copied back. Model, GitHub and cloud credentials and caller variables are not
@@ -144,7 +145,10 @@ process and its private directory. Tests get only the server's recipient profile
 through `DELTA_SHARING_TEST_PROFILE`, so they read the shared test tables through
 short-lived signed URLs. Without the secrets no server starts and integration
 tests skip. The server uses fixed local ports, so a second engineer job on the
-same host fails at this step until the first has finished. Suites of the deprecated reference server (`server/`) read cloud
+same host fails at this step until the first has finished. The server runs as
+the job user, like the engine: the user boundary separates the secrets from test
+code, while the engine's own file tools are kept away from them by its path rules
+and by `bot-test` being the only command it can run. Suites of the deprecated reference server (`server/`) read cloud
 storage directly and still cannot run in a bot job. `.github/tests` pins which
 step gets the secrets and the launcher's behavior.
 

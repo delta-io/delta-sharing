@@ -718,7 +718,7 @@ class E2eSupportTests(unittest.TestCase):
         write_script(self.root / "bin/sudo", SUDO_STUB)
         self.agent = "dsbot-123-1"
         self.passwd = self.root / "passwd"
-        self.passwd.write_text(f"{self.agent}:x:1500:1500::{self.home}:/bin/bash\n")
+        self.passwd.write_text(f"{self.agent}:x:1500:1500:delta-sharing bot test user created=1:{self.home}:/bin/bash\n")
         (self.root / "users").write_text("")
         write_script(self.root / "bin/id", ID_STUB)
         write_script(self.root / "bin/getent", "#!/bin/sh\n"
@@ -791,7 +791,9 @@ class E2eSupportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "github-env").read_text(), f"BOT_TEST_USER={self.agent}\n")
         calls = (self.root / "sudo.log").read_text().splitlines()
-        self.assertEqual(calls[0], f"-n useradd --create-home --user-group --shell /bin/bash {self.agent}")
+        self.assertRegex(calls[0], "^-n useradd --create-home --user-group --shell /bin/bash --comment "
+                         rf"delta-sharing bot test user created=\d{{10}} {self.agent}$")
+        self.assertLess(abs(int(re.search(r"created=(\d+)", calls[0]).group(1)) - time.time()), 300)
         self.assertEqual(calls[1], f"-n chmod 700 {self.home}")
         probes = [c.removeprefix(f"-n -u {self.agent} -H -- ") for c in calls[2:]]
         self.assertEqual(probes, ["sudo -n true", f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
@@ -814,22 +816,21 @@ class E2eSupportTests(unittest.TestCase):
 
 
     def test_only_stale_users_of_other_runs_are_removed(self):
-        old = time.time() - 7 * 3600
-        homes = {}
-        for name, stale in (("dsbot-77-1", True), ("dsbot-88-2", False), ("dsbot-agent", True), ("postgres", True)):
-            homes[name] = self.root / "homes" / name
-            homes[name].mkdir(parents=True)
-            if stale:
-                os.utime(homes[name], (old, old))
+        old, fresh = int(time.time()) - 7 * 3600, int(time.time()) - 600
+        others = {"dsbot-77-1": f"delta-sharing bot test user created={old}",      # stale: removed
+                  "dsbot-88-2": f"delta-sharing bot test user created={fresh}",    # another live job
+                  "dsbot-99-1": "no creation record",                               # not created by this script
+                  "dsbot-agent": f"created={old}", "postgres": f"created={old}"}   # not this script's names
         self.passwd.write_text(self.passwd.read_text() + "".join(
-            f"{name}:x:1600:1600::{home}:/bin/bash\n" for name, home in homes.items()))
-        (self.root / "users").write_text("".join(f"{name}\n" for name in homes))
+            f"{name}:x:1600:1600:{comment}:/home/{name}:/bin/bash\n" for name, comment in others.items()))
+        (self.root / "users").write_text("".join(f"{name}\n" for name in others))
         result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|ls |cat |kill )")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Removing stale test user dsbot-77-1", result.stdout)
         removed = [c.split()[-1] for c in (self.root / "sudo.log").read_text().splitlines() if " userdel " in c]
         self.assertEqual(removed, ["dsbot-77-1"])
-        self.assertEqual((self.root / "users").read_text().split(), ["dsbot-88-2", "dsbot-agent", "postgres", self.agent])
+        self.assertEqual((self.root / "users").read_text().split(),
+                         ["dsbot-88-2", "dsbot-99-1", "dsbot-agent", "postgres", self.agent])
 
     def test_cleanup_fails_when_the_test_user_cannot_be_removed(self):
         (self.runtime / "e2e").mkdir()
