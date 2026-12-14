@@ -126,8 +126,10 @@ test and lint shapes and three read-only `git-*` views of the checkout.
 Tests and lint run code from the checkout, so they never run as the job user:
 
 - `bot-e2e.sh create-agent` creates an unprivileged user named after the run,
-  checks that it has no `sudo` and cannot read the bot runtime or the test
-  server's process and files, and checks that it can run the toolchains.
+  closes the job's temporary directory to other users, checks that the new user
+  has no `sudo` and cannot read that directory, the job user's home, the bot
+  runtime or the test server's process and files, and checks that it can run the
+  toolchains.
   `cleanup` removes it and fails the job if the user, its processes or the test
   server remain. Users left by jobs that never reached cleanup are removed by a
   later job once they are six hours old, by the creation time recorded in the

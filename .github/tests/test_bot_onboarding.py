@@ -718,7 +718,13 @@ class E2eSupportTests(unittest.TestCase):
         write_script(self.root / "bin/sudo", SUDO_STUB)
         self.agent = "dsbot-123-1"
         self.passwd = self.root / "passwd"
-        self.passwd.write_text(f"{self.agent}:x:1500:1500:delta-sharing bot test user created=1:{self.home}:/bin/bash\n")
+        import getpass
+        self.job_home, self.temp = self.root / "job-home", self.root / "runner-temp"
+        self.temp.mkdir(mode=0o755)
+        self.job_home.mkdir()
+        self.passwd.write_text(
+            f"{self.agent}:x:1500:1500:delta-sharing bot test user created=1:{self.home}:/bin/bash\n"
+            f"{getpass.getuser()}:x:1000:1000::{self.job_home}:/bin/bash\n")
         (self.root / "users").write_text("")
         write_script(self.root / "bin/id", ID_STUB)
         write_script(self.root / "bin/getent", "#!/bin/sh\n"
@@ -732,6 +738,7 @@ class E2eSupportTests(unittest.TestCase):
                     "BOT_RUNTIME": str(self.runtime), "GITHUB_WORKSPACE": str(self.root / "ws"),
                     "GITHUB_ENV": str(self.root / "github-env"), "E2E_SERVER_START_TIMEOUT": "20",
                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "STUB_USERS": str(self.root / "users"),
+                    "RUNNER_TEMP": str(self.temp),
                     "JAVA_HOME_8_X64": str(self.root / "tools/jdk8"), "JAVA_HOME_17_X64": str(self.root / "tools/jdk17"),
                     "STUB_LOG": str(self.root / "sudo.log"), "STUB_AGENT_HOME": str(self.home)}
         self.secrets = {"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret",
@@ -796,7 +803,9 @@ class E2eSupportTests(unittest.TestCase):
         self.assertLess(abs(int(re.search(r"created=(\d+)", calls[0]).group(1)) - time.time()), 300)
         self.assertEqual(calls[1], f"-n chmod 700 {self.home}")
         probes = [c.removeprefix(f"-n -u {self.agent} -H -- ") for c in calls[2:]]
-        self.assertEqual(probes, ["sudo -n true", f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
+        self.assertEqual(self.temp.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(probes, ["sudo -n true", f"ls {self.temp}", f"ls {self.job_home}",
+                                  f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
                                   "cat /proc/4242/environ", "kill -0 4242",
                                   f"{self.root / 'tools/jdk17/bin/java'} -version",
                                   f"{self.root / 'tools/jdk8/bin/java'} -version",
@@ -804,7 +813,9 @@ class E2eSupportTests(unittest.TestCase):
                                   "/bin/sh -c PATH=/usr/local/bin:/usr/bin:/bin command -v cc"])
         # Any check that should be denied but succeeds, or a missing toolchain, stops the job.
         for deny, message in (("^(ls |cat |kill )", "isolation check failed: sudo"),
-                              ("^(sudo -n true|cat |kill )", "isolation check failed: reading the bot runtime"),
+                              ("^(sudo -n true|cat |kill )", "isolation check failed: reading the job's temporary directory"),
+                              (f"^(sudo -n true|ls {self.temp}|cat |kill )",
+                               "isolation check failed: reading the job user's home directory"),
                               (must_deny + "|cargo", "cannot run cargo")):
             with self.subTest(deny=deny):
                 (self.root / "github-env").unlink(missing_ok=True)

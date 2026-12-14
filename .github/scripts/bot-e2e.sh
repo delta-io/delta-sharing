@@ -92,7 +92,14 @@ create_agent() {
   [[ $home == /* && $home != / ]] || fail "Unexpected home directory for $AGENT"
   sudo -n chmod 700 "$home"
 
+  # The job's temporary directory holds step outputs and other per-job files.
+  chmod 700 "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+  local job_home; job_home=$(getent passwd "$(id -un)" | cut -d: -f6)
+  [[ $job_home == /* ]] || fail "Cannot find the job user's home directory"
+
   denied "sudo" sudo -n true
+  denied "reading the job's temporary directory" ls "$RUNNER_TEMP"
+  denied "reading the job user's home directory" ls "$job_home"
   denied "reading the bot runtime" ls "$BOT_RUNTIME"
   denied "reading the test server's files" ls "$PRIVATE"
   if [[ -s $PRIVATE/server.pid ]]; then
