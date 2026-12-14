@@ -80,6 +80,10 @@ create_agent() {
   allowed "run Java 8" "${JAVA_HOME_8_X64:?}/bin/java" -version
   allowed "run uv" "$(command -v uv)" --version
   allowed "run cargo" "$(rustup which cargo)" --version
+  # Scala tests don't need it, so this is a warning; bot-test reports it for Python runs.
+  if ! as_agent /bin/sh -c 'PATH=/usr/local/bin:/usr/bin:/bin command -v cc' >/dev/null 2>&1; then
+    echo "::warning::No C compiler (cc) on this runner: Python tests cannot build the native wrapper."
+  fi
 
   printf 'BOT_TEST_USER=%s\n' "$AGENT" >> "$GITHUB_ENV"
 }

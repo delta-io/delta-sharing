@@ -521,6 +521,7 @@ class TestLauncherTests(unittest.TestCase):
         record = ('#!/bin/bash\nprintf "%s\\n" "$PWD" "$*" > ' + shlex.quote(str(self.root / "args"))
                   + "\n/usr/bin/env > " + shlex.quote(str(self.root / "env")) + "\n")
         write_script(self.root / "bin/uv", record)
+        write_script(self.root / "bin/cc", "#!/bin/sh\nexit 0\n")
         write_script(self.repo / "build/sbt", record)
         write_script(self.root / "bin/sudo", SUDO_STUB)
         write_script(self.root / "bin/rustup", f'#!/bin/sh\necho {shlex.quote(str(self.root / "rust/cargo"))}\n')
@@ -614,6 +615,14 @@ class TestLauncherTests(unittest.TestCase):
         self.assertEqual(self.child_env()["DELTA_SHARING_TEST_PROFILE"], str(staged))
         self.assertEqual(staged.read_text(), '{"endpoint": "https://localhost:12345/"}')
         self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+
+    def test_python_runs_report_a_missing_c_compiler(self):
+        result = self.run_launcher("python-lint", STUB_DENY="command -v cc")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("no C compiler", result.stderr)
+        self.assertFalse((self.root / "args").exists())
+        # Scala runs don't need one.
+        self.assertEqual(self.run_launcher("scala-client-test", "SomeSuite", STUB_DENY="command -v cc").returncode, 0)
 
     def test_refuses_to_run_tests_without_a_separate_user(self):
         import getpass
@@ -766,7 +775,8 @@ class E2eSupportTests(unittest.TestCase):
                                   "cat /proc/4242/environ", "kill -0 4242",
                                   f"{self.root / 'tools/jdk17/bin/java'} -version",
                                   f"{self.root / 'tools/jdk8/bin/java'} -version",
-                                  f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version"])
+                                  f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version",
+                                  "/bin/sh -c PATH=/usr/local/bin:/usr/bin:/bin command -v cc"])
         # Any check that should be denied but succeeds, or a missing toolchain, stops the job.
         for deny, message in (("^(ls |cat |kill )", "isolation check failed: sudo"),
                               ("^(sudo -n true|cat |kill )", "isolation check failed: reading the bot runtime"),
