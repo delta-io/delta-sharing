@@ -51,14 +51,24 @@ start_server() {
   echo "Test server is ready after ${waited}s"
 }
 
+kill_user_processes() {
+  local user=$1 i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sudo -n pkill -KILL -u "$user" || true   # exits 1 when there is nothing to kill
+    sleep 0.5
+    pgrep -u "$user" >/dev/null 2>&1 || return 0
+  done
+}
+
 # remove_user USER: kill its processes and delete it. Returns 1 if either remains.
 remove_user() {
-  local user=$1 i
+  local user=$1
   id -u "$user" >/dev/null 2>&1 || return 0
-  sudo -n pkill -KILL -u "$user" || true   # exits 1 when there is nothing to kill
-  for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$user" >/dev/null 2>&1 || break; sleep 0.5; done
-  # Its leftovers in the shared temporary directories, deleted as that user.
+  kill_user_processes "$user"
+  # Its leftovers in the shared temporary directories, deleted as that user. Running a
+  # command as a user can start a session manager for it, so stop its processes again.
   as_user "$user" find /tmp /var/tmp -xdev -user "$user" -delete > /dev/null 2>&1 || true
+  kill_user_processes "$user"
   sudo -n userdel --remove "$user" || true
   if id -u "$user" >/dev/null 2>&1 || pgrep -u "$user" >/dev/null 2>&1; then
     echo "::error::Could not remove the test user $user or its processes; remove them on the runner."
@@ -108,9 +118,8 @@ create_agent() {
   closed "the bot runtime" "$BOT_RUNTIME"
   closed "the test server's files" "$PRIVATE"
   if [[ -n ${RUNNER_WORKSPACE:-} ]]; then
-    # The runner's own registration files sit two levels above its work folder.
-    denied "reading the runner's credentials" /bin/sh -c \
-      'test -r "$1/.credentials" || test -r "$1/.credentials_rsaparams"' sh "$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+    # The runner's registration key sits two levels above its work folder.
+    denied "reading the runner's registration key" test -r "$(dirname "$(dirname "$RUNNER_WORKSPACE")")/.credentials_rsaparams"
   fi
   if [[ -s $PRIVATE/server.pid ]]; then
     local pid; pid=$(<"$PRIVATE/server.pid")

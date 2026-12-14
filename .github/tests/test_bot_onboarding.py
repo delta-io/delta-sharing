@@ -793,9 +793,9 @@ class E2eSupportTests(unittest.TestCase):
         (self.runtime / "e2e").mkdir()
         (self.runtime / "e2e/server.pid").write_text("4242\n")
         (self.root / "runner").mkdir()
-        (self.root / "runner/.credentials").write_text("{}")
+        (self.root / "runner/.credentials_rsaparams").write_text("{}")
         closed = lambda d: f'/bin/sh -c test -r "$1" || test -x "$1" sh {d}'
-        must_deny = "^(sudo -n true|/bin/sh -c test |cat /proc/4242/environ|kill -0 4242)"
+        must_deny = "^(sudo -n true|/bin/sh -c test |test -r |cat /proc/4242/environ|kill -0 4242)"
         result = self.run_step("create-agent", STUB_DENY=must_deny)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "github-env").read_text(), f"BOT_TEST_USER={self.agent}\n")
@@ -810,7 +810,7 @@ class E2eSupportTests(unittest.TestCase):
         self.assertEqual([c.removeprefix(prefix) for c in calls[1:]], [
             f"chmod 700 {self.home}", "sudo -n true", closed(self.temp), closed(self.job_home),
             closed(self.runtime), closed(self.runtime / "e2e"),
-            f'/bin/sh -c test -r "$1/.credentials" || test -r "$1/.credentials_rsaparams" sh {self.root / "runner"}',
+            f"test -r {self.root / 'runner/.credentials_rsaparams'}",
             "cat /proc/4242/environ", "kill -0 4242",
             f"{self.root / 'tools/jdk17/bin/java'} -version", f"{self.root / 'tools/jdk8/bin/java'} -version",
             f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version",
@@ -823,7 +823,7 @@ class E2eSupportTests(unittest.TestCase):
                 (f"^(sudo -n true|.* sh {self.temp}$|{rest})", "listing or entering the job user's home directory"),
                 (f"^(sudo -n true|.* sh ({self.temp}|{self.job_home})$|{rest})", "listing or entering the bot runtime"),
                 (f"^(sudo -n true|.* sh ({self.temp}|{self.job_home}|{self.runtime}|{self.runtime}/e2e)$|{rest})",
-                 "reading the runner's credentials"),
+                 "reading the runner's registration key"),
                 (must_deny + "|cargo", "cannot run cargo")):
             with self.subTest(deny=deny):
                 (self.root / "github-env").unlink(missing_ok=True)
@@ -842,7 +842,7 @@ class E2eSupportTests(unittest.TestCase):
         self.passwd.write_text(self.passwd.read_text() + "".join(
             f"{name}:x:1600:1600:{comment}:/home/{name}:/bin/bash\n" for name, comment in others.items()))
         (self.root / "users").write_text("".join(f"{name}\n" for name in others))
-        result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|/bin/sh -c test |cat |kill )")
+        result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|/bin/sh -c test |test -r |cat |kill )")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Removing stale test user dsbot-77-1", result.stdout)
         removed = [c.split()[-1] for c in (self.root / "sudo.log").read_text().splitlines() if " userdel " in c]
@@ -858,8 +858,13 @@ class E2eSupportTests(unittest.TestCase):
         self.assertIn(f"Could not remove the test user {self.agent}", result.stdout)
         self.assertFalse((self.runtime / "e2e").exists())   # the rest of cleanup still ran
         calls = (self.root / "sudo.log").read_text().splitlines()
-        self.assertEqual(calls[0], f"-n pkill -KILL -u {self.agent}")
-        self.assertIn(f"-n userdel --remove {self.agent}", calls)
+        # Running a command as the user can start new processes for it, so they are
+        # killed again before the account is deleted.
+        self.assertEqual(calls[:4], [
+            f"-n pkill -KILL -u {self.agent}",
+            f"-n -u {self.agent} -H -- find /tmp /var/tmp -xdev -user {self.agent} -delete",
+            f"-n pkill -KILL -u {self.agent}",
+            f"-n userdel --remove {self.agent}"])
         # Once it can be removed, cleanup succeeds, and again when there is nothing left.
         self.assertEqual(self.run_step("cleanup").returncode, 0)
         self.assertEqual(self.run_step("cleanup").returncode, 0)

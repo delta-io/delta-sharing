@@ -131,7 +131,7 @@ Tests and lint run code from the checkout, so they never run as the job user:
   closes the job's temporary directory to other users, checks that the new user
   has no `sudo` and can neither list nor enter that directory, the job user's
   home, the bot runtime or the test server's files, cannot read the server's
-  process or the runner's credentials, and checks that it can run the
+  process or the runner's registration key, and checks that it can run the
   toolchains. The workspace holds only public checkouts without credentials.
   `cleanup` removes it and fails the job if the user, its processes or the test
   server remain. Users left by jobs that never reached cleanup are removed by a
