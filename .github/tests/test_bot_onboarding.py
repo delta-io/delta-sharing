@@ -485,7 +485,6 @@ if [ "$1" = -n ] && [ "$2" = -u ]; then
 fi
 case "$2" in
   pkill) exit 1 ;;
-  find) shift; exec "$@" ;;
   useradd) echo "${@: -1}" >> "$STUB_USERS" ;;
   userdel)
     [ -z "${STUB_USERDEL_FAILS:-}" ] || exit 1
@@ -738,7 +737,7 @@ class E2eSupportTests(unittest.TestCase):
                     "BOT_RUNTIME": str(self.runtime), "GITHUB_WORKSPACE": str(self.root / "ws"),
                     "GITHUB_ENV": str(self.root / "github-env"), "E2E_SERVER_START_TIMEOUT": "20",
                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "STUB_USERS": str(self.root / "users"),
-                    "RUNNER_TEMP": str(self.temp),
+                    "RUNNER_TEMP": str(self.temp), "RUNNER_WORKSPACE": str(self.root / "runner/_work/repo"),
                     "JAVA_HOME_8_X64": str(self.root / "tools/jdk8"), "JAVA_HOME_17_X64": str(self.root / "tools/jdk17"),
                     "STUB_LOG": str(self.root / "sudo.log"), "STUB_AGENT_HOME": str(self.home)}
         self.secrets = {"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret",
@@ -793,30 +792,39 @@ class E2eSupportTests(unittest.TestCase):
     def test_test_user_is_announced_only_after_every_check_passes(self):
         (self.runtime / "e2e").mkdir()
         (self.runtime / "e2e/server.pid").write_text("4242\n")
-        must_deny = "^(sudo -n true|ls |cat /proc/4242/environ|kill -0 4242)"
+        (self.root / "runner").mkdir()
+        (self.root / "runner/.credentials").write_text("{}")
+        closed = lambda d: f'/bin/sh -c test -r "$1" || test -x "$1" sh {d}'
+        must_deny = "^(sudo -n true|/bin/sh -c test |cat /proc/4242/environ|kill -0 4242)"
         result = self.run_step("create-agent", STUB_DENY=must_deny)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "github-env").read_text(), f"BOT_TEST_USER={self.agent}\n")
+        self.assertEqual(self.temp.stat().st_mode & 0o777, 0o700)
         calls = (self.root / "sudo.log").read_text().splitlines()
         self.assertRegex(calls[0], "^-n useradd --create-home --user-group --shell /bin/bash --comment "
                          rf"delta-sharing bot test user created=\d{{10}} {self.agent}$")
         self.assertLess(abs(int(re.search(r"created=(\d+)", calls[0]).group(1)) - time.time()), 300)
-        self.assertEqual(calls[1], f"-n chmod 700 {self.home}")
-        probes = [c.removeprefix(f"-n -u {self.agent} -H -- ") for c in calls[2:]]
-        self.assertEqual(self.temp.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(probes, ["sudo -n true", f"ls {self.temp}", f"ls {self.job_home}",
-                                  f"ls {self.runtime}", f"ls {self.runtime / 'e2e'}",
-                                  "cat /proc/4242/environ", "kill -0 4242",
-                                  f"{self.root / 'tools/jdk17/bin/java'} -version",
-                                  f"{self.root / 'tools/jdk8/bin/java'} -version",
-                                  f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version",
-                                  "/bin/sh -c PATH=/usr/local/bin:/usr/bin:/bin command -v cc"])
+        # Only useradd ran as root; everything else ran as the test user.
+        prefix = f"-n -u {self.agent} -H -- "
+        self.assertTrue(all(c.startswith(prefix) for c in calls[1:]))
+        self.assertEqual([c.removeprefix(prefix) for c in calls[1:]], [
+            f"chmod 700 {self.home}", "sudo -n true", closed(self.temp), closed(self.job_home),
+            closed(self.runtime), closed(self.runtime / "e2e"),
+            f'/bin/sh -c test -r "$1/.credentials" || test -r "$1/.credentials_rsaparams" sh {self.root / "runner"}',
+            "cat /proc/4242/environ", "kill -0 4242",
+            f"{self.root / 'tools/jdk17/bin/java'} -version", f"{self.root / 'tools/jdk8/bin/java'} -version",
+            f"{self.root / 'bin/uv'} --version", f"{self.root / 'tools/cargo'} --version",
+            "/bin/sh -c PATH=/usr/local/bin:/usr/bin:/bin command -v cc"])
         # Any check that should be denied but succeeds, or a missing toolchain, stops the job.
-        for deny, message in (("^(ls |cat |kill )", "isolation check failed: sudo"),
-                              ("^(sudo -n true|cat |kill )", "isolation check failed: reading the job's temporary directory"),
-                              (f"^(sudo -n true|ls {self.temp}|cat |kill )",
-                               "isolation check failed: reading the job user's home directory"),
-                              (must_deny + "|cargo", "cannot run cargo")):
+        rest = "cat /proc|kill -0"
+        for deny, message in (
+                (f"^(/bin/sh -c test |{rest})", "isolation check failed: sudo"),
+                (f"^(sudo -n true|{rest})", "listing or entering the job's temporary directory"),
+                (f"^(sudo -n true|.* sh {self.temp}$|{rest})", "listing or entering the job user's home directory"),
+                (f"^(sudo -n true|.* sh ({self.temp}|{self.job_home})$|{rest})", "listing or entering the bot runtime"),
+                (f"^(sudo -n true|.* sh ({self.temp}|{self.job_home}|{self.runtime}|{self.runtime}/e2e)$|{rest})",
+                 "reading the runner's credentials"),
+                (must_deny + "|cargo", "cannot run cargo")):
             with self.subTest(deny=deny):
                 (self.root / "github-env").unlink(missing_ok=True)
                 (self.root / "users").write_text("")
@@ -824,7 +832,6 @@ class E2eSupportTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stdout)
                 self.assertFalse((self.root / "github-env").exists())
-
 
     def test_only_stale_users_of_other_runs_are_removed(self):
         old, fresh = int(time.time()) - 7 * 3600, int(time.time()) - 600
@@ -835,7 +842,7 @@ class E2eSupportTests(unittest.TestCase):
         self.passwd.write_text(self.passwd.read_text() + "".join(
             f"{name}:x:1600:1600:{comment}:/home/{name}:/bin/bash\n" for name, comment in others.items()))
         (self.root / "users").write_text("".join(f"{name}\n" for name in others))
-        result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|ls |cat |kill )")
+        result = self.run_step("create-agent", STUB_DENY="^(sudo -n true|/bin/sh -c test |cat |kill )")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Removing stale test user dsbot-77-1", result.stdout)
         removed = [c.split()[-1] for c in (self.root / "sudo.log").read_text().splitlines() if " userdel " in c]

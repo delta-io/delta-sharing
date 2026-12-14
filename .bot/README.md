@@ -69,8 +69,10 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    toolchain for the native Python wrapper. Set optional variable
    `BOT_RUST_TOOLCHAIN` to a reviewed exact Rust version to pin it; otherwise the
    setup action installs stable. Bot jobs install no system packages. Engineer
-   jobs need passwordless `sudo` for `useradd`, `userdel`, `pkill`, `find` and
+   jobs need passwordless `sudo` for `useradd`, `userdel`, `pkill -KILL -u` and
    running commands as the test user they create, plus `flock`, `tar` and `xargs`.
+   Grant the job user only those rights, preferably through a root-owned helper
+   that fixes the arguments and the `dsbot-<run>-<attempt>` user names.
    Dependency access must follow the approved registry policy. If egress requires
    a mirror, have maintainers adapt the job-local registry configuration without
    putting mirror credentials in agent-visible environments.
@@ -127,9 +129,10 @@ Tests and lint run code from the checkout, so they never run as the job user:
 
 - `bot-e2e.sh create-agent` creates an unprivileged user named after the run,
   closes the job's temporary directory to other users, checks that the new user
-  has no `sudo` and cannot read that directory, the job user's home, the bot
-  runtime or the test server's process and files, and checks that it can run the
-  toolchains.
+  has no `sudo` and can neither list nor enter that directory, the job user's
+  home, the bot runtime or the test server's files, cannot read the server's
+  process or the runner's credentials, and checks that it can run the
+  toolchains. The workspace holds only public checkouts without credentials.
   `cleanup` removes it and fails the job if the user, its processes or the test
   server remain. Users left by jobs that never reached cleanup are removed by a
   later job once they are six hours old, by the creation time recorded in the

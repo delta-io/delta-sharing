@@ -17,7 +17,9 @@ READY=DELTA_SHARING_TEST_SERVER_READY
 PRIVATE="${BOT_RUNTIME:-}/e2e"   # under BOT_RUNTIME, which only the job user can enter
 
 fail() { printf '::error::%s\n' "$*"; exit 1; }
-as_agent() { sudo -n -u "$AGENT" -H -- "$@"; }
+# Root is needed only for useradd, userdel and pkill; everything else runs as the test user.
+as_user() { local user=$1; shift; sudo -n -u "$user" -H -- "$@"; }
+as_agent() { as_user "$AGENT" "$@"; }
 
 start_server() {
   if [[ -z ${AWS_ACCESS_KEY_ID:-} ]]; then
@@ -55,7 +57,8 @@ remove_user() {
   id -u "$user" >/dev/null 2>&1 || return 0
   sudo -n pkill -KILL -u "$user" || true   # exits 1 when there is nothing to kill
   for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$user" >/dev/null 2>&1 || break; sleep 0.5; done
-  sudo -n find /tmp /var/tmp -xdev -user "$user" -delete 2>/dev/null || true
+  # Its leftovers in the shared temporary directories, deleted as that user.
+  as_user "$user" find /tmp /var/tmp -xdev -user "$user" -delete > /dev/null 2>&1 || true
   sudo -n userdel --remove "$user" || true
   if id -u "$user" >/dev/null 2>&1 || pgrep -u "$user" >/dev/null 2>&1; then
     echo "::error::Could not remove the test user $user or its processes; remove them on the runner."
@@ -80,6 +83,8 @@ remove_stale_users() {
 
 # Every probe runs as the test user. A probe that should be denied but succeeds stops the job.
 denied() { local what=$1; shift; if as_agent "$@" >/dev/null 2>&1; then fail "Test user isolation check failed: $what"; fi; echo "ok: $what is denied"; }
+# closed WHAT DIR: the test user can neither list nor enter DIR (so not reach files in it by name).
+closed() { denied "listing or entering $1" /bin/sh -c 'test -r "$1" || test -x "$1"' sh "$2"; }
 allowed() { local what=$1; shift; as_agent "$@" >/dev/null 2>&1 || fail "The test user cannot $what"; echo "ok: can $what"; }
 
 create_agent() {
@@ -90,7 +95,7 @@ create_agent() {
     --comment "delta-sharing bot test user created=$(date +%s)" "$AGENT"
   local home; home=$(getent passwd "$AGENT" | cut -d: -f6)
   [[ $home == /* && $home != / ]] || fail "Unexpected home directory for $AGENT"
-  sudo -n chmod 700 "$home"
+  as_agent chmod 700 "$home"
 
   # The job's temporary directory holds step outputs and other per-job files.
   chmod 700 "${RUNNER_TEMP:?RUNNER_TEMP is required}"
@@ -98,10 +103,15 @@ create_agent() {
   [[ $job_home == /* ]] || fail "Cannot find the job user's home directory"
 
   denied "sudo" sudo -n true
-  denied "reading the job's temporary directory" ls "$RUNNER_TEMP"
-  denied "reading the job user's home directory" ls "$job_home"
-  denied "reading the bot runtime" ls "$BOT_RUNTIME"
-  denied "reading the test server's files" ls "$PRIVATE"
+  closed "the job's temporary directory" "$RUNNER_TEMP"
+  closed "the job user's home directory" "$job_home"
+  closed "the bot runtime" "$BOT_RUNTIME"
+  closed "the test server's files" "$PRIVATE"
+  if [[ -n ${RUNNER_WORKSPACE:-} ]]; then
+    # The runner's own registration files sit two levels above its work folder.
+    denied "reading the runner's credentials" /bin/sh -c \
+      'test -r "$1/.credentials" || test -r "$1/.credentials_rsaparams"' sh "$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+  fi
   if [[ -s $PRIVATE/server.pid ]]; then
     local pid; pid=$(<"$PRIVATE/server.pid")
     [[ $pid =~ ^[0-9]+$ ]] || fail "Unexpected test server pid"
