@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-10 -->
+<!-- distilled-through: 2026-12-15 -->
 
 ## Scala client [lang=scala]
 - L-0006 (1×, #962): Never place a retry/backoff sleep inside a synchronized method or block: the thread holds the object monitor for the whole sleep (up to the max retry duration) and starves every other caller.
@@ -28,9 +28,15 @@
 - L-0012 (1×, #1048): Before executing agent- or issue-authored code, unset every sensitive token (model, git/GitHub, and cloud) or sandbox it credential-less; scrubbing only cloud credentials still allows token exfiltration via prompt injection.
 - L-0019 (1×, #1064): When renaming a bot identity used in self-reply guards or allow/deny login sets, accept both the old and new logins during the migration window; drop the old one only after the App/secrets cutover is confirmed, or old-bot comments stop being filtered and can trigger bot loops.
 - L-0023 (1×, #1067): Set every bot self-reply guard and login allowlist to the exact login the App actually posts under, verified against a real posted comment (not the App display name or PR text); a one-token divergence like review vs reviewer silently defeats the guard and can re-trigger runs.
+- L-0026 (1×, #1070): In a red/green bug-reproduction harness, treat setup/compile/collection failure as an error (never as 'red'); require real assertion failures with errors==0 for red, and require the exact testcases that failed pre-fix to pass post-fix, not any pass with nothing failed.
+- L-0027 (1×, #1070): Grant contents:write to the App token used for GitHub's resolveReviewThread mutation (pull-requests:write alone is rejected), but confine that elevated token to the resolve call and keep it out of any LLM/agent step that reads untrusted PR or comment text.
+- L-0028 (1×, #1070): When deriving bot control state (e.g. round caps) from the bot's own posted comments, anchor the parsing regex to a trusted trailing marker and match the author by exact App login, not Bot type, so untrusted embedded log output or a spoofed marker cannot manipulate counts.
 
 ## Python tests [phase=cover; lang=python]
 - L-0022 (1×, #1035): Assert against full literal expected strings and the actual outgoing request, never a value reconstructed by the production code path or read back from the same state the code copies from, since such assertions are tautologically true.
 
 ## Integration tests [phase=cover]
 - L-0024 (1×, #1072): Require (and validate) an absolute path for any env-var file location consumed by more than one test harness; forked sbt suites and pytest resolve relative paths against different working directories.
+
+## Protocol
+- L-0025 (1×, #1080): Make every delta-sharing capability-header key safe to ignore: servers and clients must drop unrecognized keys without failing, and any side that sets a capability must still work correctly when the peer silently ignored it.
