@@ -3334,6 +3334,24 @@ be case-insensitive when processed by the server.
 This header can be used in the request for [Query Table Metadata](#query-table-metadata), 
 [Query Table](#read-data-from-a-table), and [Query Table Changes](#read-change-data-feed-from-a-table).
 
+### Unrecognized Capabilities
+New capabilities are added to the header over time, so a server may receive a capability from a newer
+client that it does not recognize, and a client may receive one from a newer server.
+
+- A server must ignore any capability in the request header whose key it does not recognize. It must
+  not fail the request because of that capability, and it must still honor every capability in the
+  same header that it does recognize. For example, a server that recognizes `responseformat` but not
+  `newcapability` must process `responseformat=delta,parquet;newcapability=true` exactly as it
+  processes `responseformat=delta,parquet`.
+- A client must ignore any capability in the response header whose key it does not recognize. It
+  must not fail because of that capability, and it must still honor every capability in the same
+  header that it does recognize.
+
+Every capability must therefore be safe to ignore. A client that sets a capability must be able to
+handle the response of a server that ignored it, and a server must not return a response that can
+only be read correctly by a client that understands a capability the client did not set in the
+request.
+
 ### responseFormat
 Specifies the expected format of the [API Response Actions](#api-response-actions). Two values are supported:
 
