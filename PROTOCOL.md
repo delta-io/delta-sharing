@@ -3515,8 +3515,8 @@ should not send it on them.
 - [Query Table Changes](#read-change-data-feed-from-a-table), when the response is a versionless
   change data feed.
 
-A server should return the same value on both APIs for the same table. A client that receives
-different values from the two APIs for the same query must fail the query.
+A server should return the same value on both APIs for the same table. A client that calls both
+APIs for the same query and receives different values must fail the query.
 
 A versionless Query Table Changes response differs from a regular one as follows:
 
@@ -3527,17 +3527,22 @@ A versionless Query Table Changes response differs from a regular one as follows
   each is a [File](#file) (`file`), instead of the `add`, `cdf` and `remove` actions of a regular
   change data feed. With `responseformat=delta` each is a
   [File in Delta Format](#file-in-delta-format) whose `deltaSingleAction` is an `add`. It contains
-  no additional metadata or protocol lines.
+  no additional metadata or protocol lines, even if `includeHistoricalMetadata` or
+  `includeHistoricalProtocol` is set.
 - A client must not interpret `version` or `timestamp` on these files as the version or timestamp
   of a change. A server should omit them.
 - The schema in the metadata line is the schema of the data files. In addition to the columns of
   the table, it includes the columns `_change_type` (`string`) and `_commit_timestamp`
-  (`timestamp`), which are stored in the files, and it has no `_commit_version` column.
-- For a paginated query, every page must have the same `versionlesscdf` value and none may
-  include the `Delta-Table-Version` header.
+  (`timestamp`), which are stored in the files, and it has no `_commit_version` column. Unlike a
+  regular change data feed, where `_commit_timestamp` is a Long in milliseconds, here it is a
+  `timestamp` column.
+- For a paginated query, a server must return the same `versionlesscdf` value on every page and
+  must not include the `Delta-Table-Version` header on any page. A client must treat a page that
+  differs as an error.
 
 The request for a versionless change data feed must set `startingTimestamp` and may set
-`endingTimestamp`. A server must return an HTTP 400 error for a request on such a table that sets
+`endingTimestamp`. If `endingTimestamp` is not set, the response includes changes up to the latest
+available change. A server must return an HTTP 400 error for a request on such a table that sets
 `startingVersion` or `endingVersion`, or that does not set `startingTimestamp`.
 
 **Compatibility**
@@ -3552,8 +3557,7 @@ The request for a versionless change data feed must set `startingTimestamp` and 
 <th>Client that doesn't set versionlesscdf=true</th>
 <td>The server returns a regular change data feed response.</td>
 <td>For a table whose change data feed is versionless, Query Table Changes must return an HTTP 400
-error stating that the client must support versionless change data feed, in any response format.
-For other tables the server returns a regular change data feed response. Query Table Metadata
+error, regardless of the requested <code>responseformat</code>. For other tables the server returns a regular change data feed response. Query Table Metadata
 still sets <code>versionlesscdf=true</code> in the response when it applies, and a client that
 doesn't recognize it ignores it.
 </td>
