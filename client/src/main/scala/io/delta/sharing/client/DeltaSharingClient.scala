@@ -1572,15 +1572,17 @@ class DeltaSharingRestClient(
     s"QueryId-${dsQueryId.getOrElse("not_set")}"
   }
 
+  // Only Query Table Changes can return versionless CDF, so the capability is not advertised on
+  // other requests. This covers every page of a paginated query. The raw path is matched because
+  // share, schema and table names are URL-encoded and may contain an encoded '/'.
+  private def isQueryTableChangesRequest(httpRequest: HttpRequestBase): Boolean = {
+    Option(httpRequest.getURI.getRawPath)
+      .exists(_.matches(".*/shares/[^/]+/schemas/[^/]+/tables/[^/]+/changes"))
+  }
+
   // The value for delta-sharing-capabilities header, semicolon separated capabilities.
   // Each capability is in the format of "key=value1,value2", values are separated by comma.
   // Example: "capability1=value1;capability2=value3,value4,value5"
-  // Only Query Table Changes can return versionless CDF, so the capability is not advertised on
-  // other requests. This covers every page of a paginated query.
-  private def isQueryTableChangesRequest(httpRequest: HttpRequestBase): Boolean = {
-    httpRequest.getURI.getPath.matches(".*/tables/[^/]+/changes")
-  }
-
   private def constructDeltaSharingCapabilities(
       setIncludeEndStreamAction: Boolean,
       setVersionlessCDF: Boolean): String = {

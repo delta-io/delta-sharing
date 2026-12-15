@@ -319,17 +319,27 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
 
   test("advertise versionless CDF capability only on batch queryTableChanges requests") {
     val tableUrl = "http://localhost/shares/share/schemas/schema/tables/view"
-    val requests = Seq(
+    val otherRequests = Seq(
       "http://localhost/shares",
+      "http://localhost/shares/share/all-tables",
       s"$tableUrl/metadata",
       s"$tableUrl/query",
       s"$tableUrl/version",
-      // A table named "changes" must not be mistaken for the queryTableChanges endpoint.
+      s"$tableUrl/queries/query-id",
+      s"$tableUrl/temporary-table-credentials",
+      // Names equal to "changes" must not be mistaken for the queryTableChanges endpoint.
       "http://localhost/shares/share/schemas/schema/tables/changes",
       "http://localhost/shares/share/schemas/schema/tables/changes/metadata",
+      "http://localhost/shares/tables/schemas/changes",
+      // An opaque URI has no path.
+      "localhost:1/shares")
+    val queryTableChangesRequests = Seq(
       s"$tableUrl/changes",
       s"$tableUrl/changes?startingTimestamp=2026-01-01T00%3A00%3A00Z",
-      s"$tableUrl/changes?maxFiles=1&pageToken=next-page")
+      s"$tableUrl/changes?maxFiles=1&pageToken=next-page",
+      // Names are URL-encoded, so an encoded '/' in a name stays within its path segment.
+      "http://localhost/prefix/shares/sh%2Fare/schemas/sch%2Fema/tables/vi%2Few/changes?x=1")
+    val requests = otherRequests ++ queryTableChangesRequests
     for {
       forStreaming <- Seq(false, true)
       responseFormat <- Seq(RESPONSE_FORMAT_PARQUET, RESPONSE_FORMAT_DELTA)
@@ -342,8 +352,7 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             .foreach { request =>
               client.prepareHeaders(request, setIncludeEndStreamAction = false)
               val capabilities = request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue
-              val isQueryTableChanges = request.getURI.getPath == "/shares/share/schemas/" +
-                "schema/tables/view/changes"
+              val isQueryTableChanges = queryTableChangesRequests.contains(url)
               assert(capabilities.toLowerCase(Locale.ROOT)
                 .contains(s"$VERSIONLESS_CDF=true") == (isQueryTableChanges && !forStreaming),
                 s"${request.getMethod} $url (forStreaming=$forStreaming)")
@@ -665,6 +674,17 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
           getEndStreamActionHeader(endStreamActionEnabled)
         val h = request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER)
         assert(h.getValue == expected)
+
+        // Only queryTableChanges requests of a batch client advertise versionless CDF.
+        val changesRequest = client.prepareHeaders(
+          new HttpGet("http://localhost/shares/s/schemas/sc/tables/t/changes?startingVersion=0"),
+          setIncludeEndStreamAction = endStreamActionEnabled)
+        val versionlessCDF = if (forStreaming) "" else s";$VERSIONLESS_CDF=true"
+        val expectedForChanges =
+          s"${RESPONSE_FORMAT}=$responseFormat$versionlessCDF$readerFeatures" +
+          getEndStreamActionHeader(endStreamActionEnabled)
+        assert(changesRequest.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue ==
+          expectedForChanges)
       } finally {
         client.close()
       }
