@@ -3488,6 +3488,70 @@ When submitting an asynchronous query, the client should include an idempotency 
 deduplicate retried submissions so that a client that retries a submission (for example after a network
 error) is mapped to the same `queryId` rather than starting a duplicate query.
 
+### versionlessCDF
+The key is `versionlesscdf` and the value is `true` or `false`, i.e. `versionlesscdf=true`.
+
+Some shared assets, such as views, have a change data feed but no table versions for it. Their change
+data feed is "versionless": it is returned as data files that already contain the change rows, instead of
+the versioned `add`, `cdf` and `remove` actions returned for a table. `versionlesscdf` lets the server
+tell the client that a change data feed is versionless, and lets the client tell the server that it can
+read one.
+
+**Request.** A client sets `versionlesscdf=true` in the request for
+[Query Table Changes](#read-change-data-feed-from-a-table) to indicate that it can process a
+versionless change data feed. The capability has no meaning on other requests, and a client should
+not send it on them.
+
+**Response.** A server sets `versionlesscdf=true` in the `delta-sharing-capabilities` response header of:
+
+- [Query Table Metadata](#query-table-metadata), when the change data feed of the queried asset is
+  versionless. The server must set it regardless of the capabilities in the request, because a client
+  may use it to plan a change data feed query before calling Query Table Changes. The rest of the
+  metadata response is unchanged, and still includes the `delta-table-version` header.
+- [Query Table Changes](#read-change-data-feed-from-a-table), when the response is a versionless
+  change data feed. The server must set the same value on both APIs for the same asset.
+
+A versionless Query Table Changes response differs from a regular one as follows:
+
+- It does not include the `delta-table-version` response header. A client must treat a response
+  that has both `versionlesscdf=true` and `delta-table-version`, or neither, as an error.
+- After the protocol and metadata lines, it contains only `file` actions, in the response format
+  negotiated by [responseFormat](#responseformat). A client must ignore `version` and `timestamp`
+  on these actions.
+- The schema in the metadata line describes the change rows as they are stored in the files. It
+  includes the `_change_type` and `_commit_timestamp` columns and has no `_commit_version` column.
+- The query must be bounded by `startingTimestamp` and, optionally, `endingTimestamp`. A server
+  must reject a query on such an asset that sets `startingVersion` or `endingVersion`.
+
+**Compatibility**
+
+<table>
+<tr>
+<th>Client/Server</th>
+<th>Server that doesn't recognize the capability</th>
+<th>Server that recognizes the capability</th>
+</tr>
+<tr>
+<th>Client that doesn't set versionlesscdf=true</th>
+<td>The server returns a regular change data feed response.</td>
+<td>For an asset whose change data feed is versionless, Query Table Changes must return an error
+stating that the client must support versionless CDF. For other assets the server returns a regular
+change data feed response. Query Table Metadata still sets <code>versionlesscdf=true</code> in the
+response when it applies, and a client that doesn't recognize it ignores it.
+</td>
+</tr>
+<tr>
+<th>Client that sets versionlesscdf=true</th>
+<td>The capability is ignored by the server, which returns a regular change data feed response. The
+client must be able to process a response without <code>versionlesscdf=true</code>.
+</td>
+<td>For an asset whose change data feed is versionless, the server sets <code>versionlesscdf=true</code>
+in the response header and returns a versionless change data feed. For other assets it returns a
+regular change data feed response, without <code>versionlesscdf=true</code>.
+</td>
+</tr>
+</table>
+
 
 ## File ID Hash Header
 
