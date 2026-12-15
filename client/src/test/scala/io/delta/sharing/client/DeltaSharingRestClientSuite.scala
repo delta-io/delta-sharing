@@ -21,7 +21,7 @@ import java.util.Locale
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.http.HttpHeaders
-import org.apache.http.client.methods.{HttpGet, HttpHead, HttpPost, HttpRequestBase}
+import org.apache.http.client.methods.{HttpGet, HttpPost, HttpRequestBase}
 
 import io.delta.sharing.client.model.{
   AddCDCFile,
@@ -162,10 +162,12 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
           target: String,
           requireVersion: Boolean,
           setIncludeEndStreamAction: Boolean,
-          requestFileIdHash: Option[String] = None): ParsedDeltaSharingResponse = {
+          requestFileIdHash: Option[String] = None,
+          setVersionlessCDF: Boolean = false): ParsedDeltaSharingResponse = {
         assert(!requireVersion)
+        // Every queryTableChanges request, including later pages, must ask for versionless CDF.
         val request = prepareHeaders(
-          new HttpGet(target), setIncludeEndStreamAction, requestFileIdHash)
+          new HttpGet(target), setIncludeEndStreamAction, requestFileIdHash, setVersionlessCDF)
         assert(request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue
           .contains(s"$VERSIONLESS_CDF=true"))
         if (paginationEnabled) {
@@ -208,7 +210,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             allowNoContent: Boolean,
             fetchAsOneString: Boolean,
             setIncludeEndStreamAction: Boolean,
-            requestFileIdHash: Option[String]
+            requestFileIdHash: Option[String],
+            setVersionlessCDF: Boolean
         ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
           (tableVersion, Map.empty, Nil, None)
         }
@@ -264,7 +267,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             allowNoContent: Boolean,
             fetchAsOneString: Boolean,
             setIncludeEndStreamAction: Boolean,
-            requestFileIdHash: Option[String]
+            requestFileIdHash: Option[String],
+            setVersionlessCDF: Boolean
         ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
           assert(httpRequest.getURI.getPath.endsWith("/metadata"))
           requests += 1
@@ -301,7 +305,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             allowNoContent: Boolean,
             fetchAsOneString: Boolean,
             setIncludeEndStreamAction: Boolean,
-            requestFileIdHash: Option[String]
+            requestFileIdHash: Option[String],
+            setVersionlessCDF: Boolean
         ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
           (None, Map(RESPONSE_FORMAT -> responseFormat, VERSIONLESS_CDF -> "true"), Nil, None)
         }
@@ -318,45 +323,50 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
   }
 
   test("advertise versionless CDF capability only on batch queryTableChanges requests") {
-    val tableUrl = "http://localhost/shares/share/schemas/schema/tables/view"
-    val otherRequests = Seq(
-      "http://localhost/shares",
-      "http://localhost/shares/share/all-tables",
-      s"$tableUrl/metadata",
-      s"$tableUrl/query",
-      s"$tableUrl/version",
-      s"$tableUrl/queries/query-id",
-      s"$tableUrl/temporary-table-credentials",
-      // Names equal to "changes" must not be mistaken for the queryTableChanges endpoint.
-      "http://localhost/shares/share/schemas/schema/tables/changes",
-      "http://localhost/shares/share/schemas/schema/tables/changes/metadata",
-      "http://localhost/shares/tables/schemas/changes",
-      // An opaque URI has no path.
-      "localhost:1/shares")
-    val queryTableChangesRequests = Seq(
-      s"$tableUrl/changes",
-      s"$tableUrl/changes?startingTimestamp=2026-01-01T00%3A00%3A00Z",
-      s"$tableUrl/changes?maxFiles=1&pageToken=next-page",
-      // Names are URL-encoded, so an encoded '/' in a name stays within its path segment.
-      "http://localhost/prefix/shares/sh%2Fare/schemas/sch%2Fema/tables/vi%2Few/changes?x=1")
-    val requests = otherRequests ++ queryTableChangesRequests
+    val table = Table(name = "view", schema = "schema", share = "share")
     for {
       forStreaming <- Seq(false, true)
       responseFormat <- Seq(RESPONSE_FORMAT_PARQUET, RESPONSE_FORMAT_DELTA)
+      paginationEnabled <- Seq(false, true)
     } {
+      val capabilitiesByEndpoint = scala.collection.mutable.Map[String, String]()
       val client = new DeltaSharingRestClient(
-        unitTestProfileProvider, forStreaming = forStreaming, responseFormat = responseFormat)
+        unitTestProfileProvider,
+        forStreaming = forStreaming,
+        responseFormat = responseFormat,
+        queryTablePaginationEnabled = paginationEnabled) {
+        // Capture the headers each API sends, then abort before any network call.
+        override private[client] def getResponse(
+            httpRequest: HttpRequestBase,
+            allowNoContent: Boolean,
+            fetchAsOneString: Boolean,
+            setIncludeEndStreamAction: Boolean,
+            requestFileIdHash: Option[String],
+            setVersionlessCDF: Boolean
+        ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
+          prepareHeaders(
+            httpRequest, setIncludeEndStreamAction, requestFileIdHash, setVersionlessCDF)
+          capabilitiesByEndpoint(httpRequest.getURI.getPath.split("/").last) =
+            httpRequest.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue
+          throw new IllegalStateException("request captured")
+        }
+      }
       try {
-        requests.foreach { url =>
-          Seq[HttpRequestBase](new HttpGet(url), new HttpPost(url), new HttpHead(url))
-            .foreach { request =>
-              client.prepareHeaders(request, setIncludeEndStreamAction = false)
-              val capabilities = request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue
-              val isQueryTableChanges = queryTableChangesRequests.contains(url)
-              assert(capabilities.toLowerCase(Locale.ROOT)
-                .contains(s"$VERSIONLESS_CDF=true") == (isQueryTableChanges && !forStreaming),
-                s"${request.getMethod} $url (forStreaming=$forStreaming)")
-            }
+        Seq[() => Any](
+          () => client.listAllTables(),
+          () => client.getMetadata(table),
+          () => client.getTableVersion(table),
+          () => client.getFiles(table, Nil, None, None, None, None, None, None),
+          () => client.getFiles(table, 0L, None, None),
+          () => client.getCDFFiles(
+            table, Map(DeltaSharingOptions.CDF_START_VERSION -> "0"), false, None)
+        ).foreach(call => intercept[IllegalStateException](call()))
+        assert(capabilitiesByEndpoint.keySet ==
+          Set("shares", "metadata", "version", "query", "changes"))
+        capabilitiesByEndpoint.foreach { case (endpoint, capabilities) =>
+          assert(capabilities.toLowerCase(Locale.ROOT).contains(s"$VERSIONLESS_CDF=true") ==
+            (endpoint == "changes" && !forStreaming),
+            s"$endpoint (forStreaming=$forStreaming, paginationEnabled=$paginationEnabled)")
         }
       } finally {
         client.close()
@@ -677,8 +687,9 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
 
         // Only queryTableChanges requests of a batch client advertise versionless CDF.
         val changesRequest = client.prepareHeaders(
-          new HttpGet("http://localhost/shares/s/schemas/sc/tables/t/changes?startingVersion=0"),
-          setIncludeEndStreamAction = endStreamActionEnabled)
+          new HttpGet("random_url"),
+          setIncludeEndStreamAction = endStreamActionEnabled,
+          setVersionlessCDF = true)
         val versionlessCDF = if (forStreaming) "" else s";$VERSIONLESS_CDF=true"
         val expectedForChanges =
           s"${RESPONSE_FORMAT}=$responseFormat$versionlessCDF$readerFeatures" +
@@ -2129,7 +2140,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
           allowNoContent: Boolean = false,
           fetchAsOneString: Boolean = false,
           setIncludeEndStreamAction: Boolean = false,
-          requestFileIdHash: Option[String]
+          requestFileIdHash: Option[String],
+          setVersionlessCDF: Boolean
         ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
           // Return a mock response with the test JSON
           (
@@ -2192,7 +2204,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         capturedRequest = Some(httpRequest)
         // Return a mock response
@@ -2247,7 +2260,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         capturedRequest = Some(httpRequest)
         (
@@ -2295,7 +2309,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         // Return a mock response with multiple lines (invalid for this endpoint)
         (
@@ -2331,7 +2346,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         // Return a mock response with no lines (invalid)
         (
@@ -2365,7 +2381,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         (
           None,
@@ -2397,7 +2414,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         (
           None,
@@ -2430,7 +2448,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         (
           None,
@@ -2462,7 +2481,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         (
           None,
@@ -2493,7 +2513,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         allowNoContent: Boolean = false,
         fetchAsOneString: Boolean = false,
         setIncludeEndStreamAction: Boolean = false,
-        requestFileIdHash: Option[String]
+        requestFileIdHash: Option[String],
+        setVersionlessCDF: Boolean
       ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
         (
           None,
@@ -2529,7 +2550,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             target: String,
             requireVersion: Boolean,
             setIncludeEndStreamAction: Boolean,
-            requestFileIdHash: Option[String]
+            requestFileIdHash: Option[String],
+            setVersionlessCDF: Boolean
         ): ParsedDeltaSharingResponse = {
           // Return a mock response with a different version than requested
           ParsedDeltaSharingResponse(
@@ -2823,7 +2845,8 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         target: String,
         requireVersion: Boolean,
         setIncludeEndStreamAction: Boolean,
-        requestFileIdHash: Option[String] = None): ParsedDeltaSharingResponse = {
+        requestFileIdHash: Option[String] = None,
+        setVersionlessCDF: Boolean = false): ParsedDeltaSharingResponse = {
       capturedTarget = target
       val (respondedFormat, lines) = if (responseFormat == RESPONSE_FORMAT_DELTA) {
         (RESPONSE_FORMAT_DELTA, Seq(

@@ -794,7 +794,8 @@ class DeltaSharingRestClient(
           target,
           requireVersion = false,
           setIncludeEndStreamAction = endStreamActionEnabled,
-          requestFileIdHash = fileIdHash
+          requestFileIdHash = fileIdHash,
+          setVersionlessCDF = true
         )
         val (filteredLines, _) = maybeExtractEndStreamAction(response.lines)
         logInfo(s"Took ${System.currentTimeMillis() - start} ms to query ${filteredLines.size} " +
@@ -902,7 +903,8 @@ class DeltaSharingRestClient(
       updatedUrl,
       requireVersion = false,
       setIncludeEndStreamAction = endStreamActionEnabled,
-      requestFileIdHash = fileIdHash
+      requestFileIdHash = fileIdHash,
+      setVersionlessCDF = true
     )
     var (filteredLines, endStreamAction) = maybeExtractEndStreamAction(response.lines)
     if (endStreamAction.isEmpty) {
@@ -934,7 +936,8 @@ class DeltaSharingRestClient(
         pageNumber = numPages,
         setIncludeEndStreamAction = endStreamActionEnabled,
         requestFileIdHash = fileIdHash,
-        expectedIsVersionlessCDF = getRespondedVersionlessCDF(response.capabilitiesMap)
+        expectedIsVersionlessCDF = getRespondedVersionlessCDF(response.capabilitiesMap),
+        setVersionlessCDF = true
       )
       allLines.appendAll(res._1)
       endStreamAction = res._2
@@ -966,6 +969,7 @@ class DeltaSharingRestClient(
   // Send next page query request. Validate the response and return next page files
   // (as original json string) with EndStreamAction. EndStreamAction might be null
   // if it's not returned in the response.
+  // scalastyle:off argcount
   private def fetchNextPageFiles(
       targetUrl: String,
       requestBody: Option[NextPageRequest],
@@ -976,7 +980,9 @@ class DeltaSharingRestClient(
       pageNumber: Int,
       setIncludeEndStreamAction: Boolean,
       requestFileIdHash: Option[String] = None,
-      expectedIsVersionlessCDF: Boolean = false): (Seq[String], Option[EndStreamAction]) = {
+      expectedIsVersionlessCDF: Boolean = false,
+      setVersionlessCDF: Boolean = false): (Seq[String], Option[EndStreamAction]) = {
+    // scalastyle:on argcount
     val start = System.currentTimeMillis()
     val response = if (requestBody.isDefined) {
       getNDJsonPost(
@@ -990,7 +996,8 @@ class DeltaSharingRestClient(
         target = targetUrl,
         requireVersion = false,
         setIncludeEndStreamAction = setIncludeEndStreamAction,
-        requestFileIdHash = requestFileIdHash
+        requestFileIdHash = requestFileIdHash,
+        setVersionlessCDF = setVersionlessCDF
       )
     }
     logInfo(s"Took ${System.currentTimeMillis() - start} to fetch ${pageNumber}th page " +
@@ -1069,11 +1076,13 @@ class DeltaSharingRestClient(
       target: String,
       requireVersion: Boolean,
       setIncludeEndStreamAction: Boolean,
-      requestFileIdHash: Option[String] = None): ParsedDeltaSharingResponse = {
+      requestFileIdHash: Option[String] = None,
+      setVersionlessCDF: Boolean = false): ParsedDeltaSharingResponse = {
     val (version, capabilitiesMap, lines, fileIdHash) = getResponse(
       new HttpGet(target),
       setIncludeEndStreamAction = setIncludeEndStreamAction,
-      requestFileIdHash = requestFileIdHash
+      requestFileIdHash = requestFileIdHash,
+      setVersionlessCDF = setVersionlessCDF
     )
 
     if (requireVersion && version.isEmpty) {
@@ -1336,7 +1345,8 @@ class DeltaSharingRestClient(
   private[client] def prepareHeaders(
       httpRequest: HttpRequestBase,
       setIncludeEndStreamAction: Boolean,
-      requestFileIdHash: Option[String] = None): HttpRequestBase = {
+      requestFileIdHash: Option[String] = None,
+      setVersionlessCDF: Boolean = false): HttpRequestBase = {
     val fileIdHashEntry = requestFileIdHash.map { v =>
       val value = v.toLowerCase(Locale.ROOT)
       if (!FILEIDHASH_VALID_VALUES.contains(value)) {
@@ -1358,7 +1368,7 @@ class DeltaSharingRestClient(
       HttpHeaders.USER_AGENT -> getUserAgent(),
       DELTA_SHARING_CAPABILITIES_HEADER -> constructDeltaSharingCapabilities(
         setIncludeEndStreamAction,
-        setVersionlessCDF = isQueryTableChangesRequest(httpRequest)
+        setVersionlessCDF
       )
     ) ++ customeHeaders ++ fileIdHashEntry.toIterable
     headers.foreach(header => httpRequest.setHeader(header._1, header._2))
@@ -1407,7 +1417,8 @@ class DeltaSharingRestClient(
       allowNoContent: Boolean = false,
       fetchAsOneString: Boolean = false,
       setIncludeEndStreamAction: Boolean = false,
-      requestFileIdHash: Option[String] = None
+      requestFileIdHash: Option[String] = None,
+      setVersionlessCDF: Boolean = false
   ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
     // Reset dsQueryId before calling RetryUtils, and before prepareHeaders.
     dsQueryId = Some(UUID.randomUUID().toString().split('-').head)
@@ -1417,7 +1428,8 @@ class DeltaSharingRestClient(
         allowNoContent,
         fetchAsOneString,
         setIncludeEndStreamAction,
-        requestFileIdHash)
+        requestFileIdHash,
+        setVersionlessCDF)
     } catch {
       // A failure to establish the outbound connection to the sharing server (e.g. local
       // ephemeral-port exhaustion, connection refused, or unresolvable host) surfaces here as a
@@ -1454,13 +1466,15 @@ class DeltaSharingRestClient(
       allowNoContent: Boolean,
       fetchAsOneString: Boolean,
       setIncludeEndStreamAction: Boolean,
-      requestFileIdHash: Option[String]
+      requestFileIdHash: Option[String],
+      setVersionlessCDF: Boolean
   ): (Option[Long], Map[String, String], Seq[String], Option[String]) = {
     RetryUtils.runWithExponentialBackoff(numRetries, maxRetryDuration, retrySleepInterval) {
       val profile = profileProvider.getProfile
       val response = executeHttpRequest(
         getHttpHost(profile.endpoint),
-        prepareHeaders(httpRequest, setIncludeEndStreamAction, requestFileIdHash)
+        prepareHeaders(
+          httpRequest, setIncludeEndStreamAction, requestFileIdHash, setVersionlessCDF)
       )
       try {
         val status = response.getStatusLine()
@@ -1572,14 +1586,6 @@ class DeltaSharingRestClient(
     s"QueryId-${dsQueryId.getOrElse("not_set")}"
   }
 
-  // Only Query Table Changes can return versionless CDF, so the capability is not advertised on
-  // other requests. This covers every page of a paginated query. The raw path is matched because
-  // share, schema and table names are URL-encoded and may contain an encoded '/'.
-  private def isQueryTableChangesRequest(httpRequest: HttpRequestBase): Boolean = {
-    Option(httpRequest.getURI.getRawPath)
-      .exists(_.matches(".*/shares/[^/]+/schemas/[^/]+/tables/[^/]+/changes"))
-  }
-
   // The value for delta-sharing-capabilities header, semicolon separated capabilities.
   // Each capability is in the format of "key=value1,value2", values are separated by comma.
   // Example: "capability1=value1;capability2=value3,value4,value5"
@@ -1587,7 +1593,8 @@ class DeltaSharingRestClient(
       setIncludeEndStreamAction: Boolean,
       setVersionlessCDF: Boolean): String = {
     var capabilities = Seq[String](s"${RESPONSE_FORMAT}=$responseFormat")
-    // CDF on views does not support streaming.
+    // Only Query Table Changes can return versionless CDF, so only those requests set
+    // setVersionlessCDF. CDF on views does not support streaming.
     if (setVersionlessCDF && !forStreaming) {
       capabilities = capabilities :+ s"$VERSIONLESS_CDF=true"
     }
