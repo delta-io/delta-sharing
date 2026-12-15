@@ -317,12 +317,17 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
     }
   }
 
-  test("advertise versionless CDF capability on all batch requests") {
+  test("advertise versionless CDF capability only on batch queryTableChanges requests") {
     val tableUrl = "http://localhost/shares/share/schemas/schema/tables/view"
     val requests = Seq(
       "http://localhost/shares",
       s"$tableUrl/metadata",
       s"$tableUrl/query",
+      s"$tableUrl/version",
+      // A table named "changes" must not be mistaken for the queryTableChanges endpoint.
+      "http://localhost/shares/share/schemas/schema/tables/changes",
+      "http://localhost/shares/share/schemas/schema/tables/changes/metadata",
+      s"$tableUrl/changes",
       s"$tableUrl/changes?startingTimestamp=2026-01-01T00%3A00%3A00Z",
       s"$tableUrl/changes?maxFiles=1&pageToken=next-page")
     for {
@@ -337,8 +342,10 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
             .foreach { request =>
               client.prepareHeaders(request, setIncludeEndStreamAction = false)
               val capabilities = request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER).getValue
+              val isQueryTableChanges = request.getURI.getPath == "/shares/share/schemas/" +
+                "schema/tables/view/changes"
               assert(capabilities.toLowerCase(Locale.ROOT)
-                .contains(s"$VERSIONLESS_CDF=true") == !forStreaming,
+                .contains(s"$VERSIONLESS_CDF=true") == (isQueryTableChanges && !forStreaming),
                 s"${request.getMethod} $url (forStreaming=$forStreaming)")
             }
         }
@@ -654,8 +661,7 @@ class DeltaSharingRestClientSuite extends DeltaSharingIntegrationTest {
         val request = client.prepareHeaders(httpRequest,
           setIncludeEndStreamAction = endStreamActionEnabled)
         checkUserAgent(request, forStreaming)
-        val versionlessCDF = if (forStreaming) "" else s";$VERSIONLESS_CDF=true"
-        val expected = s"${RESPONSE_FORMAT}=$responseFormat$versionlessCDF$readerFeatures" +
+        val expected = s"${RESPONSE_FORMAT}=$responseFormat$readerFeatures" +
           getEndStreamActionHeader(endStreamActionEnabled)
         val h = request.getFirstHeader(DELTA_SHARING_CAPABILITIES_HEADER)
         assert(h.getValue == expected)

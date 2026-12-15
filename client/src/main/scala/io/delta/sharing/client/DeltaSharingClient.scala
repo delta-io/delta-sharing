@@ -1357,7 +1357,8 @@ class DeltaSharingRestClient(
     val headers = Map(
       HttpHeaders.USER_AGENT -> getUserAgent(),
       DELTA_SHARING_CAPABILITIES_HEADER -> constructDeltaSharingCapabilities(
-        setIncludeEndStreamAction
+        setIncludeEndStreamAction,
+        setVersionlessCDF = isQueryTableChangesRequest(httpRequest)
       )
     ) ++ customeHeaders ++ fileIdHashEntry.toIterable
     headers.foreach(header => httpRequest.setHeader(header._1, header._2))
@@ -1574,9 +1575,18 @@ class DeltaSharingRestClient(
   // The value for delta-sharing-capabilities header, semicolon separated capabilities.
   // Each capability is in the format of "key=value1,value2", values are separated by comma.
   // Example: "capability1=value1;capability2=value3,value4,value5"
-  private def constructDeltaSharingCapabilities(setIncludeEndStreamAction: Boolean): String = {
+  // Only Query Table Changes can return versionless CDF, so the capability is not advertised on
+  // other requests. This covers every page of a paginated query.
+  private def isQueryTableChangesRequest(httpRequest: HttpRequestBase): Boolean = {
+    httpRequest.getURI.getPath.matches(".*/tables/[^/]+/changes")
+  }
+
+  private def constructDeltaSharingCapabilities(
+      setIncludeEndStreamAction: Boolean,
+      setVersionlessCDF: Boolean): String = {
     var capabilities = Seq[String](s"${RESPONSE_FORMAT}=$responseFormat")
-    if (!forStreaming) {
+    // CDF on views does not support streaming.
+    if (setVersionlessCDF && !forStreaming) {
       capabilities = capabilities :+ s"$VERSIONLESS_CDF=true"
     }
     if (responseFormatSet.contains(RESPONSE_FORMAT_DELTA) && readerFeatures.nonEmpty) {
