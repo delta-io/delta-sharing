@@ -96,22 +96,24 @@ class DeltaSharingProfileDeserializer extends JsonDeserializer[DeltaSharingProfi
   override def deserialize(p: JsonParser, ctxt: DeserializationContext): DeltaSharingProfile = {
     val node: ObjectNode = p.getCodec.readTree(p).asInstanceOf[ObjectNode]
     val profileType = node.path("type").asText("bearer_token").toLowerCase(Locale.ROOT)
+    val shareCredentialsVersion = Option(node.get("shareCredentialsVersion"))
+      .filterNot(_.isNull).map(_.asInt())
     profileType match {
       case "bearer_token" =>
         BearerTokenDeltaSharingProfile(
-          shareCredentialsVersion = Option(node.get("shareCredentialsVersion")).map(_.asInt()),
-          endpoint = Option(node.get("endpoint")).map(_.asText()).orNull,
-          bearerToken = Option(node.get("bearerToken")).map(_.asText()).orNull,
-          expirationTime = Option(node.get("expirationTime")).map(_.asText()).orNull
+          shareCredentialsVersion = shareCredentialsVersion,
+          endpoint = node.path("endpoint").asText(null),
+          bearerToken = node.path("bearerToken").asText(null),
+          expirationTime = node.path("expirationTime").asText(null)
         )
       case "oauth_client_credentials" =>
         OAuthClientCredentialsDeltaSharingProfile(
-          shareCredentialsVersion = Option(node.get("shareCredentialsVersion")).map(_.asInt()),
-          endpoint = Option(node.get("endpoint")).map(_.asText()).orNull,
-          tokenEndpoint = Option(node.get("tokenEndpoint")).map(_.asText()).orNull,
-          clientId = Option(node.get("clientId")).map(_.asText()).orNull,
-          clientSecret = Option(node.get("clientSecret")).map(_.asText()).orNull,
-          scope = Option(node.get("scope")).map(_.asText())
+          shareCredentialsVersion = shareCredentialsVersion,
+          endpoint = node.path("endpoint").asText(null),
+          tokenEndpoint = node.path("tokenEndpoint").asText(null),
+          clientId = node.path("clientId").asText(null),
+          clientSecret = node.path("clientSecret").asText(null),
+          scope = Option(node.path("scope").asText(null))
         )
       case _ => throw new IllegalArgumentException(s"Unknown profile type $profileType")
     }
