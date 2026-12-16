@@ -8,6 +8,13 @@ name: Reviewer Bot
     - synchronize
     - reopened
     - ready_for_review
+  # Fork PRs: one review of the current commit when a maintainer adds the
+  # `review-bot` label. This file comes from the PR's base branch and the
+  # scripts, prompts and configuration from the default branch; the PR's tree
+  # is read as data and never run.
+  pull_request_target:
+    types:
+    - labeled
   workflow_dispatch:
     inputs:
       pr_number:
@@ -27,7 +34,12 @@ jobs:
       && (github.event_name != 'workflow_dispatch'
           || github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main'))
       && (github.event_name == 'workflow_dispatch'
-          || (github.event.pull_request.head.repo.fork == false
+          || (github.event_name == 'pull_request'
+              && github.event.pull_request.head.repo.fork == false
+              && github.event.pull_request.draft == false)
+          || (github.event_name == 'pull_request_target'
+              && github.event.label.name == 'review-bot'
+              && github.event.pull_request.head.repo.full_name != github.repository
               && github.event.pull_request.draft == false))
     runs-on:
     - self-hosted
@@ -40,7 +52,11 @@ jobs:
       issues: read
     timeout-minutes: 30
     concurrency:
-      group: reviewer-bot-${{ github.event.pull_request.number || inputs.pr_number }}
+      # Label events get a group per label, so adding an unrelated label can
+      # never cancel a review that is running for the same PR.
+      group: >-
+        reviewer-bot-${{ github.event.pull_request.number || inputs.pr_number }}${{
+        github.event_name == 'pull_request_target' && format('-label-{0}', github.event.label.name) || '' }}
       cancel-in-progress: true
     defaults:
       run:
@@ -74,6 +90,12 @@ jobs:
         path: bot-work
         fetch-depth: 0
         persist-credentials: false
+      if: steps.context.outputs.eligible == 'true'
+    - name: Keep only regular files in the review copy
+      run: |
+        # The reviewer reads this copy as data: plain files and directories only.
+        find bot-work -type l -delete
+        test -z "$(find bot-work ! -type f ! -type d -print -quit)"
       if: steps.context.outputs.eligible == 'true'
     - name: Mint consumer write token
       id: app-token

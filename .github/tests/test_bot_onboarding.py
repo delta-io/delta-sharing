@@ -24,6 +24,7 @@ REPO = "example-owner/example-repo"
 PR = {"state": "open", "draft": False,
       "head": {"sha": "a" * 40, "ref": "bot/test", "repo": {"full_name": REPO}},
       "base": {"sha": "b" * 40}, "labels": [{"name": "engineer-bot"}, {"name": "review-bot"}]}
+FORK_PR = {**PR, "head": {**PR["head"], "repo": {"full_name": "outside/fork"}}}
 
 
 class EventTests(unittest.TestCase):
@@ -36,7 +37,13 @@ class EventTests(unittest.TestCase):
         return {"repository": {"full_name": REPO}, "sender": {"login": "maintainer", "type": "User"},
                 "pull_request": {"number": 42}, "comment": {"id": 123}}
 
-    def call(self, mode="review", event=None, actor="maintainer", pr=None, permission="write"):
+    def labelled(self, **changes):
+        # A maintainer adding the review label to PR 42 at commit aaaa...
+        return {**self.event(), "action": "labeled", "label": {"name": "review-bot"},
+                "pull_request": {"number": 42, "head": {"sha": "a" * 40}}, **changes}
+
+    def call(self, mode="review", event=None, actor="maintainer", pr=None, permission="write",
+             event_name="pull_request"):
         event = event or self.event()
         def api(route):
             if route.endswith("/permission"):
@@ -45,7 +52,7 @@ class EventTests(unittest.TestCase):
                 return pr or PR
             raise AssertionError(route)
         with patch.object(context, "api", side_effect=api):
-            return context.prepare(mode, "pull_request", event, actor)
+            return context.prepare(mode, event_name, event, actor)
 
     def test_maintainer_review_has_live_validated_shas(self):
         out, env = self.call()
@@ -84,6 +91,39 @@ class EventTests(unittest.TestCase):
             out, env = context.prepare("review", "workflow_dispatch", self.event(), "maintainer", "42")
         self.assertEqual(out["eligible"], "false")
         self.assertFalse(env)
+
+    def test_fork_pr_is_reviewed_when_a_maintainer_adds_the_review_label(self):
+        out, env = self.call(event=self.labelled(), pr=FORK_PR, event_name="pull_request_target")
+        self.assertEqual(out, {"eligible": "true", "head": "a" * 40, "base": "b" * 40})
+        self.assertEqual((env["PR_NUMBER"], env["HEAD_SHA"], env["PR_BASE_SHA"]), (42, "a" * 40, "b" * 40))
+
+    def test_fork_review_is_refused_unless_every_condition_holds(self):
+        app = "oss-engineer-bot[bot]"
+        cases = {
+            "labeller without write access": {"permission": "read"},
+            "another label": {"event": self.labelled(label={"name": "engineer-bot"})},
+            "label removed": {"event": self.labelled(action="unlabeled")},
+            "a push, not a label": {"event": self.labelled(action="synchronize")},
+            "label added by an App": {"event": self.labelled(sender={"login": app, "type": "Bot"}), "actor": app},
+            "sender is not the actor": {"event": self.labelled(sender={"login": "someone-else", "type": "User"})},
+            "same-repository PR": {"pr": PR},
+            "commit pushed after the label": {
+                "event": self.labelled(pull_request={"number": 42, "head": {"sha": "c" * 40}})},
+            "draft": {"pr": {**FORK_PR, "draft": True}},
+            "closed": {"pr": {**FORK_PR, "state": "closed"}},
+            "deleted fork": {"pr": {**FORK_PR, "head": {**FORK_PR["head"], "repo": None}}},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                arguments = {"event": self.labelled(), "pr": FORK_PR, **change}
+                out, env = self.call(event_name="pull_request_target", **arguments)
+                self.assertEqual(out, {"eligible": "false"})
+                self.assertFalse(env)
+
+    def test_fork_trigger_serves_review_only(self):
+        for mode in ("review-followup", "engineer", "engineer-followup", "learning"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "review only"):
+                self.call(mode, event=self.labelled(), pr=FORK_PR, event_name="pull_request_target")
 
     def test_review_and_followup_need_no_label(self):
         for mode in ("review", "review-followup"):
@@ -307,7 +347,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_reviewer_runs_by_default_under_master_flag(self):
         workflow = self.workflows["reviewer-bot.yml"]
-        # No label trigger: adding unrelated labels must not start duplicate reviews.
+        # No label trigger for same-repository PRs: labels must not start duplicate reviews.
         self.assertEqual(workflow["on"]["pull_request"]["types"],
                          ["opened", "synchronize", "reopened", "ready_for_review"])
         for name in ("reviewer-bot.yml", "reviewer-bot-followup.yml"):
@@ -359,6 +399,77 @@ class WorkflowTests(unittest.TestCase):
         for workflow in self.workflows.values():
             if any(k in workflow["on"] for k in ("pull_request", "pull_request_review_comment")):
                 self.assertIn("github.event.pull_request.head.repo.fork == false", workflow["jobs"]["bot"]["if"])
+
+    def test_only_the_reviewer_serves_fork_prs_and_only_for_the_review_label(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(name=name):
+                self.assertEqual("pull_request_target" in workflow["on"], name == "reviewer-bot.yml")
+        workflow = self.workflows["reviewer-bot.yml"]
+        self.assertEqual(workflow["on"]["pull_request_target"], {"types": ["labeled"]})
+        condition = " ".join(workflow["jobs"]["bot"]["if"].split())
+        self.assertIn("(github.event_name == 'pull_request_target'"
+                      " && github.event.label.name == 'review-bot'"
+                      " && github.event.pull_request.head.repo.full_name != github.repository"
+                      " && github.event.pull_request.draft == false)", condition)
+        self.assertIn("(github.event_name == 'pull_request'"
+                      " && github.event.pull_request.head.repo.fork == false", condition)
+        self.assertEqual(context.FORK_REVIEW_LABEL, "review-bot")
+        # A label event shares a concurrency group only with the same label on the same PR.
+        group = "".join(workflow["jobs"]["bot"]["concurrency"]["group"].split())
+        self.assertEqual(group, "reviewer-bot-${{github.event.pull_request.number||inputs.pr_number}}"
+                                "${{github.event_name=='pull_request_target'"
+                                "&&format('-label-{0}',github.event.label.name)||''}}")
+        # Nothing in the job runs from the PR's tree, and no action is loaded from it.
+        steps = workflow["jobs"]["bot"]["steps"]
+        for step in steps:
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("bot-work", step.get("uses", ""))
+                self.assertNotIn("bot-work", step.get("working-directory", ""))
+                if step["name"] != "Keep only regular files in the review copy":
+                    self.assertNotIn("bot-work", step.get("run", ""))
+
+    def test_review_copy_holds_only_regular_files_before_the_reviewer_reads_it(self):
+        steps = self.workflows["reviewer-bot.yml"]["jobs"]["bot"]["steps"]
+        names = [step["name"] for step in steps]
+        clean = names.index("Keep only regular files in the review copy")
+        self.assertLess(names.index("Checkout bot-work"), clean)
+        self.assertLess(clean, names.index("Review PR"))
+        self.assertLess(clean, names.index("Mint consumer write token"))
+        script = steps[clean]["run"]
+
+        def run(prepare):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                copy, outside = root / "bot-work", root / "outside"
+                (copy / "src").mkdir(parents=True)
+                (copy / "src/code.py").write_text("print('kept')\n")
+                (outside / "dir").mkdir(parents=True)
+                (outside / "file").write_text("not part of the PR\n")
+                (outside / "dir/notes.md").write_text("not part of the PR\n")
+                prepare(copy, outside)
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                        cwd=tmp, capture_output=True, text=True)
+                left = sorted(str(p.relative_to(copy)) for p in copy.rglob("*"))
+                links = [p for p in copy.rglob("*") if p.is_symlink()]
+                kept = (outside / "file").read_text() + (outside / "dir/notes.md").read_text()
+                return result.returncode, left, links, kept
+
+        def links(copy, outside):
+            (copy / "CONTRIBUTING.md").symlink_to(outside / "file")
+            (copy / ".claude").symlink_to(outside / "dir", target_is_directory=True)
+            (copy / "src/relative").symlink_to("../../outside/file")
+            (copy / "src/dangling").symlink_to(outside / "missing")
+
+        code, left, remaining, kept = run(links)
+        self.assertEqual(code, 0)
+        self.assertEqual(left, ["src", "src/code.py"])
+        self.assertFalse(remaining)
+        self.assertEqual(kept, "not part of the PR\n" * 2)
+        # Anything else that is neither a file nor a directory stops the job.
+        code, _, _, _ = run(lambda copy, outside: os.mkfifo(copy / "src/pipe"))
+        self.assertNotEqual(code, 0)
+        code, left, _, _ = run(lambda copy, outside: None)
+        self.assertEqual((code, left), (0, ["src", "src/code.py"]))
 
     def test_external_actions_are_pinned_and_no_private_cross_repo_uses(self):
         documents = list(self.workflows.values())
