@@ -16,10 +16,10 @@
 
 package io.delta.sharing.client
 
-import java.io.{ByteArrayInputStream, InputStream}
+import java.io.{ByteArrayInputStream, InputStream, IOException}
 import java.net.{SocketException, SocketTimeoutException}
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import org.apache.hadoop.fs.FileSystem
 import org.apache.http.{HttpEntity, HttpStatus, ProtocolVersion}
@@ -28,7 +28,7 @@ import org.apache.http.message.BasicHttpResponse
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.delta.sharing.PreSignedUrlFetcher
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.when
+import org.mockito.Mockito.{never, verify, when}
 import org.scalatestplus.mockito.MockitoSugar
 
 import io.delta.sharing.client.util.{RetryUtils, UnexpectedHttpStatus}
@@ -87,6 +87,37 @@ class RandomAccessHttpInputStreamSuite extends SparkFunSuite with MockitoSugar {
       stream.seek(100L)
     }
     assert(!error.getMessage().contains(uri))
+  }
+
+  test("available() does not open a stream or fail when no stream is open") {
+    val data = "abc".getBytes(StandardCharsets.UTF_8)
+    val client = createPartialContentClient(() => new ByteArrayInputStream(data))
+    val url = new AtomicReference[String]("test.uri")
+    val fetcher = mock[PreSignedUrlFetcher]
+    when(fetcher.getUrl()).thenAnswer(_ => url.get())
+    val stream = new RandomAccessHttpInputStream(
+      client,
+      fetcher,
+      data.length.toLong,
+      new FileSystem.Statistics("idbfs"),
+      numRetries = 3
+    )
+
+    assert(stream.available() == 0)
+    verify(client, never()).execute(any())
+
+    assert(stream.read() == 'a'.toInt)
+    assert(stream.available() == 2)
+
+    // A refreshed URL drops the open stream.
+    url.set("test.uri.refreshed")
+    assert(stream.available() == 0)
+    assert(stream.getPos == 1L)
+
+    stream.close()
+    intercept[IOException] {
+      stream.available()
+    }
   }
 
   test("read(buf, off, len) retries on transient stream errors when enabled") {
