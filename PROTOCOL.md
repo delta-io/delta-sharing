@@ -3298,7 +3298,7 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken`, `r2
 | secretAccessKey | String | The secret access key that can be used to sign AWS API requests. | Required |
 | sessionToken | String | The token that users must pass to AWS API to use the temporary credentials. | Required |
 | s3Endpoint | String | Endpoint of the S3-compatible storage the credentials are for, such as `https://s3.example.com`. Absent for AWS S3. | Optional |
-| s3Region | String | Region to sign requests for. Required when `s3Endpoint` is present. | Optional |
+| s3Region | String | Region to sign requests for. Required when `s3Endpoint` is present; may also be set for AWS S3. | Optional |
 | s3PathStyleAccess | Boolean | Whether requests name the bucket in the path (`true`) rather than in the host name (`false`). Required when `s3Endpoint` is present, absent otherwise. | Optional |
 
 A client that does not read `s3Endpoint` sends the credentials to AWS instead of the S3-compatible storage, and the request fails.
@@ -3322,6 +3322,8 @@ A client that does not read `s3Endpoint` sends the credentials to AWS instead of
 | accessKeyId | String | The access key ID that identifies the temporary credentials. | Required |
 | secretAccessKey | String | The secret access key that can be used to sign Cloudflare R2 requests. | Required |
 | sessionToken | String | The token that users must pass to Cloudflare R2 to use the temporary credentials. | Required |
+
+The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`.
 
 #### Delta Kernel Example
 
