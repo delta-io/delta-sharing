@@ -16,13 +16,19 @@
 package io.delta.sharing.client.auth
 
 import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
-import org.apache.http.{HttpException, HttpRequest, HttpResponse}
+import scala.collection.JavaConverters._
+
+import org.apache.http.{HttpEntityEnclosingRequest, HttpException, HttpRequest, HttpResponse}
+import org.apache.http.client.utils.URLEncodedUtils
 import org.apache.http.entity.{ContentType, StringEntity}
 import org.apache.http.impl.bootstrap.{HttpServer, ServerBootstrap}
 import org.apache.http.impl.client.{CloseableHttpClient, HttpClients}
 import org.apache.http.protocol.{HttpContext, HttpRequestHandler}
+import org.apache.http.util.EntityUtils
 import org.apache.spark.SparkFunSuite
 import org.scalatest.prop.TableDrivenPropertyChecks
 
@@ -118,6 +124,50 @@ class OAuthClientSuite extends SparkFunSuite with TableDrivenPropertyChecks {
       assert(token.creationTimestamp >= start && token.creationTimestamp <= end)
 
       stopServer()
+    }
+  }
+
+  private val scopeWithReservedCharacters =
+    "data+read reports&export=1 https://graph.microsoft.com/.default"
+
+  private val clientCredentialsFormScenarios = Table(
+    ("description", "scope", "expectedParams"),
+    ("form-encode scope", Some(scopeWithReservedCharacters),
+      Seq("grant_type" -> "client_credentials", "scope" -> scopeWithReservedCharacters)),
+    ("omit an absent scope", None, Seq("grant_type" -> "client_credentials"))
+  )
+
+  forAll(clientCredentialsFormScenarios) { (description, scope, expectedParams) =>
+    test(s"OAuthClient should $description in client credentials requests") {
+      val body = new AtomicReference[String]()
+      val contentTypes = new AtomicReference[Seq[String]]()
+      startServer(new HttpRequestHandler {
+        override def handle(request: HttpRequest,
+                            response: HttpResponse,
+                            context: HttpContext): Unit = {
+          val entityRequest = request.asInstanceOf[HttpEntityEnclosingRequest]
+          body.set(EntityUtils.toString(entityRequest.getEntity, StandardCharsets.UTF_8))
+          contentTypes.set(request.getHeaders("content-type").map(_.getValue).toVector)
+          response.setEntity(new StringEntity(
+            """{"access_token":"test-access-token","expires_in":3600}""",
+            ContentType.APPLICATION_JSON))
+          response.setStatusCode(200)
+        }
+      })
+
+      val httpClient = HttpClients.createDefault()
+      try {
+        val oauthClient = new OAuthClient(httpClient, AuthConfig(),
+          "http://localhost:1080/token", "client-id", "client-secret", scope)
+        oauthClient.clientCredentials()
+
+        assert(contentTypes.get() == Seq("application/x-www-form-urlencoded"))
+        val params = URLEncodedUtils.parse(body.get(), StandardCharsets.UTF_8).asScala
+          .map(param => param.getName -> param.getValue).toVector
+        assert(params == expectedParams)
+      } finally {
+        httpClient.close()
+      }
     }
   }
 
