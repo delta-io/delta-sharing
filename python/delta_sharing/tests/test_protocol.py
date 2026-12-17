@@ -122,7 +122,7 @@ def test_share_profile(tmp_path):
         DeltaSharingProfile.read_from_file(io.StringIO(json))
 
 
-def test_share_profile_relative_path(tmp_path, monkeypatch):
+def test_share_profile_pathlib_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     json = """
         {
             "shareCredentialsVersion": 1,
@@ -142,6 +142,9 @@ def test_share_profile_relative_path(tmp_path, monkeypatch):
     nested_dir.mkdir()
     nested_profile_path = nested_dir / "my#profile.json"
     nested_profile_path.write_text(json)
+
+    assert nested_profile_path.is_absolute()
+    assert DeltaSharingProfile.read_from_file(nested_profile_path) == expected
 
     monkeypatch.chdir(tmp_path)
 
