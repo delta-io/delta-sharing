@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-15 -->
+<!-- distilled-through: 2026-12-17 -->
 
 ## Scala client [lang=scala]
 - L-0006 (1×, #962): Never place a retry/backoff sleep inside a synchronized method or block: the thread holds the object monitor for the whole sleep (up to the max retry duration) and starves every other caller.
@@ -13,6 +13,7 @@
 - L-0015 (1×, #1044): In cross-implementation integration tests assert on stable signals (HTTP status, error presence), not an exact errorCode string or message text, which differ per server.
 - L-0017 (1×, #1045): Compare list-endpoint responses (shares, tables) by sorting both sides on a stable key; the protocol leaves element order unspecified and it varies per server.
 - L-0018 (1×, #1040): Define the integration-test share/table catalog once in a shared data file consumed by every server under test, rather than duplicating the fixture definitions in each server's code.
+- L-0030 (1×, #1084): To assert which capability an endpoint advertises, exercise that endpoint's real public API method and capture the outgoing request, rather than calling the header-construction helper directly on a hand-built URL.
 
 ## Python connector [lang=python]
 - L-0009 (1×, #1030): Under pandas 3, pd.Timestamp columns default to microsecond resolution (pandas 2 used nanosecond); normalize timestamp dtype in tests instead of asserting nanosecond.
@@ -40,3 +41,4 @@
 
 ## Protocol
 - L-0025 (1×, #1080): Make every delta-sharing capability-header key safe to ignore: servers and clients must drop unrecognized keys without failing, and any side that sets a capability must still work correctly when the peer silently ignored it.
+- L-0029 (1×, #1085 #1084): Advertise the versionlesscdf capability only on queryTableChanges (change-data-feed) requests, never on queryTable, metadata, or list endpoints, since no other endpoint can return versionless CDF; suppress it for streaming.
