@@ -3347,6 +3347,7 @@ hadoopConf.set("fs.s3a.session.token", "YOUR_SESSION_TOKEN");
 hadoopConf.set("fs.s3a.endpoint", "YOUR_S3_ENDPOINT");
 hadoopConf.set("fs.s3a.endpoint.region", "YOUR_S3_REGION");
 hadoopConf.set("fs.s3a.path.style.access", "YOUR_S3_PATH_STYLE_ACCESS");
+// For R2, read s3a://<bucket>/<path> from endpoint https://<account_id>.r2.cloudflarestorage.com, region auto
 Engine myEngine = DefaultEngine.create(hadoopConf);
 Table myTable = Table.forPath(myEngine, myTablePath);
 ...
@@ -3534,6 +3535,7 @@ requests to `s3Endpoint`.
 A server must not return `s3Endpoint` to a client that did not set `s3compatible`, nor `r2Credentials` to a client
 that did not set `r2`. For a table on such storage, it returns 400 instead. A client that does not set
 `s3compatible` would otherwise send the access key ID, session token, bucket name and object keys to AWS S3.
+A client that gets 400 falls back to URL access if the table's `accessModes` contains `url`, or fails the request.
 
 ## File ID Hash Header
 
