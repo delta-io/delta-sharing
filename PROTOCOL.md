@@ -3029,6 +3029,9 @@ This API returns Cloud Tokens, which are directory (prefix) based STS tokens tha
 `Authorization: Bearer {token}`
 
 Optional: `Content-Type: application/json; charset=utf-8`
+
+Optional: `delta-sharing-capabilities: storagetypes=s3compatible,r2`, see
+[storageTypes](#storagetypes) for details.
 </td>
 </tr>
 <tr>
@@ -3301,7 +3304,7 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken`, `r2
 | s3Region | String | Region to sign requests for. Required when `s3Endpoint` is present; may also be set for AWS S3. | Optional |
 | s3PathStyleAccess | Boolean | Whether requests name the bucket in the path (`true`) rather than in the host name (`false`). Required when `s3Endpoint` is present, absent otherwise. | Optional |
 
-A client that does not read `s3Endpoint` sends the credentials to AWS instead of the S3-compatible storage, and the request fails.
+A server returns `s3Endpoint` only to a client that sets `storagetypes=s3compatible`, see [storageTypes](#storagetypes).
 
 #### AzureUserDelegationSAS
 
@@ -3323,7 +3326,7 @@ A client that does not read `s3Endpoint` sends the credentials to AWS instead of
 | secretAccessKey | String | The secret access key that can be used to sign Cloudflare R2 requests. | Required |
 | sessionToken | String | The token that users must pass to Cloudflare R2 to use the temporary credentials. | Required |
 
-The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`.
+The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`. A server returns `r2Credentials` only to a client that sets `storagetypes=r2`, see [storageTypes](#storagetypes).
 
 #### Delta Kernel Example
 
@@ -3340,6 +3343,10 @@ hadoopConf.set("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.Temp
 hadoopConf.set("fs.s3a.access.key", "YOUR_ACCESS_KEY_ID");
 hadoopConf.set("fs.s3a.secret.key", "YOUR_SECRET_ACCESS_KEY")
 hadoopConf.set("fs.s3a.session.token", "YOUR_SESSION_TOKEN");
+// Only for S3-compatible storage, from s3Endpoint, s3Region and s3PathStyleAccess
+hadoopConf.set("fs.s3a.endpoint", "YOUR_S3_ENDPOINT");
+hadoopConf.set("fs.s3a.endpoint.region", "YOUR_S3_REGION");
+hadoopConf.set("fs.s3a.path.style.access", "YOUR_S3_PATH_STYLE_ACCESS");
 Engine myEngine = DefaultEngine.create(hadoopConf);
 Table myTable = Table.forPath(myEngine, myTablePath);
 ...
@@ -3356,7 +3363,8 @@ Example: "responseformat=delta;readerfeatures=deletionvectors,columnmapping". Al
 be case-insensitive when processed by the server.
 
 This header can be used in the request for [Query Table Metadata](#query-table-metadata), 
-[Query Table](#read-data-from-a-table), and [Query Table Changes](#read-change-data-feed-from-a-table).
+[Query Table](#read-data-from-a-table), [Query Table Changes](#read-change-data-feed-from-a-table), and
+[Generate Temporary Table Credential](#generate-temporary-table-credential).
 
 ### Unrecognized Capabilities
 New capabilities are added to the header over time, so a server may receive a capability from a newer
@@ -3512,6 +3520,20 @@ When submitting an asynchronous query, the client should include an idempotency 
 deduplicate retried submissions so that a client that retries a submission (for example after a network
 error) is mapped to the same `queryId` rather than starting a duplicate query.
 
+
+### storageTypes
+The key is `storagetypes` and the values are `s3compatible` and `r2`, i.e. `storagetypes=s3compatible,r2`.
+
+This header can be used in the request for [Generate Temporary Table Credential](#generate-temporary-table-credential).
+It lists the storage, besides AWS S3, Azure and GCS, that the client can read with temporary credentials:
+
+- s3compatible: The client reads `s3Endpoint`, `s3Region` and `s3PathStyleAccess` in `AwsCredentials` and sends
+requests to `s3Endpoint`.
+- r2: The client reads `R2Credentials`.
+
+A server must not return `s3Endpoint` to a client that did not set `s3compatible`, nor `r2Credentials` to a client
+that did not set `r2`. For a table on such storage, it returns 400 instead. A client that does not set
+`s3compatible` would otherwise send the access key ID, session token, bucket name and object keys to AWS S3.
 
 ## File ID Hash Header
 
