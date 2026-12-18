@@ -3339,14 +3339,15 @@ import org.apache.hadoop.conf.Configuration;
 
 String myTablePath = "s3://some/path/to/table";
 Configuration hadoopConf = new Configuration();
-hadoopConf.set("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
-hadoopConf.set("fs.s3a.access.key", "YOUR_ACCESS_KEY_ID");
-hadoopConf.set("fs.s3a.secret.key", "YOUR_SECRET_ACCESS_KEY")
-hadoopConf.set("fs.s3a.session.token", "YOUR_SESSION_TOKEN");
+// Per bucket, since credentials are issued per location
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.access.key", "YOUR_ACCESS_KEY_ID");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.secret.key", "YOUR_SECRET_ACCESS_KEY")
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.session.token", "YOUR_SESSION_TOKEN");
 // Only for S3-compatible storage, from s3Endpoint, s3Region and s3PathStyleAccess
-hadoopConf.set("fs.s3a.endpoint", "YOUR_S3_ENDPOINT");
-hadoopConf.set("fs.s3a.endpoint.region", "YOUR_S3_REGION");
-hadoopConf.set("fs.s3a.path.style.access", "YOUR_S3_PATH_STYLE_ACCESS");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.endpoint", "YOUR_S3_ENDPOINT");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.endpoint.region", "YOUR_S3_REGION");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.path.style.access", "YOUR_S3_PATH_STYLE_ACCESS");
 // For R2, read s3a://<bucket>/<path> from endpoint https://<account_id>.r2.cloudflarestorage.com, region auto
 Engine myEngine = DefaultEngine.create(hadoopConf);
 Table myTable = Table.forPath(myEngine, myTablePath);
@@ -3531,6 +3532,8 @@ It lists the storage, besides AWS S3, Azure and GCS, that the client can read wi
 - s3compatible: The client reads `s3Endpoint`, `s3Region` and `s3PathStyleAccess` in `AwsCredentials` and sends
 requests to `s3Endpoint`.
 - r2: The client reads `R2Credentials`.
+
+A server ignores values it does not recognize.
 
 A server must not return `s3Endpoint` to a client that did not set `s3compatible`, nor `r2Credentials` to a client
 that did not set `r2`. For a table on such storage, it returns 400 instead. A client that does not set
