@@ -203,11 +203,12 @@ class DataSharingRestClient:
             return DataSharingRestClient.DELTA_SNAPSHOT_READER_FEATURES
 
     def __set_capabilities_header(self, response_format=None, for_cdf=False):
-        capabilities = []
-        if response_format is not None:
-            capabilities.extend([response_format, self.__get_reader_features(for_cdf)])
-        capabilities.append(DataSharingRestClient.VERSIONLESS_CDF)
-        self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] = ";".join(capabilities)
+        if response_format is None:
+            self._session.headers.pop(DataSharingRestClient.CAPABILITIES_HEADER, None)
+        else:
+            self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] = ";".join(
+                [response_format, self.__get_reader_features(for_cdf)]
+            )
 
     def set_sharing_capabilities_header(self, for_cdf=False):
         self.__set_capabilities_header(
@@ -215,25 +216,23 @@ class DataSharingRestClient:
         )
 
     def remove_sharing_capabilities_header(self):
-        # Parquet view CDF also requires versionlesscdf=true when format preferences are cleared.
         self.__set_capabilities_header()
 
     def set_delta_format_header(self, for_cdf=False):
         self.__set_capabilities_header(DataSharingRestClient.DELTA_RESPONSE_FORMAT, for_cdf)
 
     def remove_delta_format_header(self):
-        # Parquet view CDF also requires versionlesscdf=true when format preferences are cleared.
         self.__set_capabilities_header()
 
-    def __end_stream_action_request_headers(self) -> Dict[str, str]:
-        # Only queryTable and queryTableChanges return EndStreamAction, so the capability is added
-        # per request rather than to the session headers.
-        capabilities = self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER]
-        return {
-            DataSharingRestClient.CAPABILITIES_HEADER: ";".join(
-                [capabilities, DataSharingRestClient.INCLUDE_END_STREAM_ACTION]
-            )
-        }
+    def __request_capabilities_headers(self, *capabilities: str) -> Dict[str, str]:
+        # Some capabilities only apply to specific endpoints, so they are added per request rather
+        # than to the session headers: only queryTable and queryTableChanges return
+        # EndStreamAction, and only queryTableChanges can return versionless CDF.
+        session_capabilities = self._session.headers.get(DataSharingRestClient.CAPABILITIES_HEADER)
+        all_capabilities = ([session_capabilities] if session_capabilities else []) + list(
+            capabilities
+        )
+        return {DataSharingRestClient.CAPABILITIES_HEADER: ";".join(all_capabilities)}
 
     @staticmethod
     def _response_capability_values(headers: Mapping[str, str], name: str) -> List[str]:
@@ -534,7 +533,9 @@ class DataSharingRestClient:
             f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/query",
             data=data,
             return_headers=True,
-            headers=self.__end_stream_action_request_headers(),
+            headers=self.__request_capabilities_headers(
+                DataSharingRestClient.INCLUDE_END_STREAM_ACTION
+            ),
         ) as values:
             headers = values[0]
             # it's a bug in the server if it doesn't return delta-table-version in the header
@@ -586,7 +587,12 @@ class DataSharingRestClient:
         query_str += "&".join(params)
 
         with self._get_internal(
-            query_str, return_headers=True, headers=self.__end_stream_action_request_headers()
+            query_str,
+            return_headers=True,
+            headers=self.__request_capabilities_headers(
+                DataSharingRestClient.VERSIONLESS_CDF,
+                DataSharingRestClient.INCLUDE_END_STREAM_ACTION,
+            ),
         ) as (headers, response_lines):
             has_table_version = DataSharingRestClient.DELTA_TABLE_VERSION_HEADER in headers
             is_versionless_cdf = self._response_has_versionless_cdf(headers)
