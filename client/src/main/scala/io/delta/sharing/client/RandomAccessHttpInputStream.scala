@@ -286,7 +286,11 @@ private[sharing] class RandomAccessHttpInputStream(
 
   override def available(): Int = synchronized {
     assertNotClosed()
-    currentStream.available()
+    if (currentStream == null) {
+      0
+    } else {
+      currentStream.available()
+    }
   }
 
   /**
