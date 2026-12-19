@@ -98,11 +98,14 @@ writer changing the workflow definition itself. Keep branch/runner protections.
    opened, reopened or marked ready, and re-reviewed on each push. No extra
    reviewer flag is needed; the engineer and learning flags remain unchanged.
 
-   A fork PR is reviewed only when a person with write access adds the
-   `review-bot` label to it, and only at the commit that was its head when the
-   label was added. Read the change before adding the label. A later push is
-   not reviewed: remove the label and add it again. The label on its own grants
-   nothing; labels added by anyone else, by an App, or to a draft are ignored.
+   A fork PR is reviewed only when a person with write access starts it, in
+   one of two ways: by adding the `review-bot` label, or by pushing to a PR
+   that already has the label. Each review covers the commit that person
+   labelled or pushed. So a team member working from a fork adds the label
+   once and every later push of theirs is reviewed. A push by anyone else is
+   not reviewed: read the change, then remove the label and add it again.
+   The label on its own grants nothing; labels and pushes by an App, and
+   anything on a draft, are ignored.
    Replies on a fork PR's review threads are not answered by the follow-up.
 3. Only after approving test execution/isolation, set `BOT_ENGINEER_ENABLED=true`.
    A maintainer labels a small non-sensitive issue `engineer-bot`, or dispatches

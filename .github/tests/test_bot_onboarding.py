@@ -42,6 +42,11 @@ class EventTests(unittest.TestCase):
         return {**self.event(), "action": "labeled", "label": {"name": "review-bot"},
                 "pull_request": {"number": 42, "head": {"sha": "a" * 40}}, **changes}
 
+    def pushed(self, **changes):
+        # A maintainer pushing commit aaaa... to PR 42.
+        return {**self.event(), "action": "synchronize",
+                "pull_request": {"number": 42, "head": {"sha": "a" * 40}}, **changes}
+
     def call(self, mode="review", event=None, actor="maintainer", pr=None, permission="write",
              event_name="pull_request"):
         event = event or self.event()
@@ -97,21 +102,39 @@ class EventTests(unittest.TestCase):
         self.assertEqual(out, {"eligible": "true", "head": "a" * 40, "base": "b" * 40})
         self.assertEqual((env["PR_NUMBER"], env["HEAD_SHA"], env["PR_BASE_SHA"]), (42, "a" * 40, "b" * 40))
 
+    def test_labelled_fork_pr_is_reviewed_when_a_person_with_write_access_pushes(self):
+        out, env = self.call(event=self.pushed(), pr=FORK_PR, event_name="pull_request_target")
+        self.assertEqual(out, {"eligible": "true", "head": "a" * 40, "base": "b" * 40})
+        self.assertEqual((env["PR_NUMBER"], env["HEAD_SHA"], env["PR_BASE_SHA"]), (42, "a" * 40, "b" * 40))
+
     def test_fork_review_is_refused_unless_every_condition_holds(self):
         app = "oss-engineer-bot[bot]"
+        other = {"number": 42, "head": {"sha": "c" * 40}}
+        unlabelled = {**FORK_PR, "labels": [{"name": "engineer-bot"}]}
         cases = {
+            # Adding the label.
             "labeller without write access": {"permission": "read"},
             "another label": {"event": self.labelled(label={"name": "engineer-bot"})},
             "label removed": {"event": self.labelled(action="unlabeled")},
-            "a push, not a label": {"event": self.labelled(action="synchronize")},
             "label added by an App": {"event": self.labelled(sender={"login": app, "type": "Bot"}), "actor": app},
-            "sender is not the actor": {"event": self.labelled(sender={"login": "someone-else", "type": "User"})},
-            "same-repository PR": {"pr": PR},
-            "commit pushed after the label": {
-                "event": self.labelled(pull_request={"number": 42, "head": {"sha": "c" * 40}})},
-            "draft": {"pr": {**FORK_PR, "draft": True}},
-            "closed": {"pr": {**FORK_PR, "state": "closed"}},
-            "deleted fork": {"pr": {**FORK_PR, "head": {**FORK_PR["head"], "repo": None}}},
+            "labeller is not the actor": {"event": self.labelled(sender={"login": "someone-else", "type": "User"})},
+            "labelled same-repository PR": {"pr": PR},
+            "commit pushed after the label": {"event": self.labelled(pull_request=other)},
+            "labelled draft": {"pr": {**FORK_PR, "draft": True}},
+            "labelled closed PR": {"pr": {**FORK_PR, "state": "closed"}},
+            "labelled PR of a deleted fork": {"pr": {**FORK_PR, "head": {**FORK_PR["head"], "repo": None}}},
+            # Pushing to a PR.
+            "push without write access": {"event": self.pushed(), "permission": "read"},
+            "push to a PR without the label": {"event": self.pushed(), "pr": unlabelled},
+            "push by an App": {"event": self.pushed(sender={"login": app, "type": "Bot"}), "actor": app},
+            "pusher is not the actor": {"event": self.pushed(sender={"login": "someone-else", "type": "User"})},
+            "push to a same-repository PR": {"event": self.pushed(), "pr": PR},
+            "newer commit pushed since": {"event": self.pushed(pull_request=other)},
+            "push to a draft": {"event": self.pushed(), "pr": {**FORK_PR, "draft": True}},
+            "push to a closed PR": {"event": self.pushed(), "pr": {**FORK_PR, "state": "closed"}},
+            # Nothing else starts a fork review, with or without the label.
+            **{f"action {action}": {"event": self.pushed(action=action)}
+               for action in ("opened", "reopened", "ready_for_review", "edited", "unlabeled", "closed")},
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -119,6 +142,17 @@ class EventTests(unittest.TestCase):
                 out, env = self.call(event_name="pull_request_target", **arguments)
                 self.assertEqual(out, {"eligible": "false"})
                 self.assertFalse(env)
+
+    def test_fork_review_says_how_to_get_a_review_when_the_person_lacks_write_access(self):
+        for event in (self.labelled(), self.pushed()):
+            with self.subTest(action=event["action"]), patch("builtins.print") as printed:
+                out, _ = self.call(event=event, pr=FORK_PR, permission="read", event_name="pull_request_target")
+                self.assertEqual(out, {"eligible": "false"})
+                self.assertIn("a person with write access", printed.call_args.args[0])
+        # Other triggers stay silent: who may run them is not a fork-review matter.
+        with patch("builtins.print") as printed:
+            self.call(permission="read")
+            printed.assert_not_called()
 
     def test_fork_trigger_serves_review_only(self):
         for mode in ("review-followup", "engineer", "engineer-followup", "learning"):
@@ -351,11 +385,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(workflow["on"]["pull_request"]["types"],
                          ["opened", "synchronize", "reopened", "ready_for_review"])
         for name in ("reviewer-bot.yml", "reviewer-bot-followup.yml"):
-            condition = self.workflows[name]["jobs"]["bot"]["if"]
+            condition = " ".join(self.workflows[name]["jobs"]["bot"]["if"].split())
             self.assertIn("vars.BOT_ENGINE_ENABLED == 'true'", condition)
             self.assertNotIn("BOT_REVIEWER_ENABLED", json.dumps(self.workflows[name]))
             self.assertIn("github.event.pull_request.head.repo.fork == false", condition)
-            self.assertNotIn("labels", condition)
+            # Same-repository PRs never need a label; only the fork clause names one.
+            self.assertNotIn("label", condition.split("|| (github.event_name == 'pull_request_target'")[0])
+        self.assertNotIn("label", self.workflows["reviewer-bot-followup.yml"]["jobs"]["bot"]["if"])
 
     def test_reviewer_followup_token_can_resolve_threads_and_review_stays_read_only(self):
         def token(name):
@@ -405,20 +441,25 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual("pull_request_target" in workflow["on"], name == "reviewer-bot.yml")
         workflow = self.workflows["reviewer-bot.yml"]
-        self.assertEqual(workflow["on"]["pull_request_target"], {"types": ["labeled"]})
+        self.assertEqual(workflow["on"]["pull_request_target"], {"types": ["labeled", "synchronize"]})
         condition = " ".join(workflow["jobs"]["bot"]["if"].split())
+        # The job starts only for the label itself, or a push to a PR that has it.
         self.assertIn("(github.event_name == 'pull_request_target'"
-                      " && github.event.label.name == 'review-bot'"
                       " && github.event.pull_request.head.repo.full_name != github.repository"
-                      " && github.event.pull_request.draft == false)", condition)
+                      " && github.event.pull_request.draft == false"
+                      " && ((github.event.action == 'labeled' && github.event.label.name == 'review-bot')"
+                      " || (github.event.action == 'synchronize'"
+                      " && contains(github.event.pull_request.labels.*.name, 'review-bot'))))", condition)
         self.assertIn("(github.event_name == 'pull_request'"
                       " && github.event.pull_request.head.repo.fork == false", condition)
         self.assertEqual(context.FORK_REVIEW_LABEL, "review-bot")
-        # A label event shares a concurrency group only with the same label on the same PR.
+        # Fork reviews of one PR share a group, apart from same-repository reviews
+        # and from events for any other label.
         group = "".join(workflow["jobs"]["bot"]["concurrency"]["group"].split())
         self.assertEqual(group, "reviewer-bot-${{github.event.pull_request.number||inputs.pr_number}}"
                                 "${{github.event_name=='pull_request_target'"
-                                "&&format('-label-{0}',github.event.label.name)||''}}")
+                                "&&(github.event.action=='labeled'&&github.event.label.name!='review-bot'"
+                                "&&format('-label-{0}',github.event.label.name)||'-fork')||''}}")
         # Nothing in the job runs from the PR's tree, and no action is loaded from it.
         steps = workflow["jobs"]["bot"]["steps"]
         for step in steps:

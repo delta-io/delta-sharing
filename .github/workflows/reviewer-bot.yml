@@ -8,13 +8,14 @@ name: Reviewer Bot
     - synchronize
     - reopened
     - ready_for_review
-  # Fork PRs: one review of the current commit when a maintainer adds the
-  # `review-bot` label. This file comes from the PR's base branch and the
-  # scripts, prompts and configuration from the default branch; the PR's tree
-  # is read as data and never run.
+  # Fork PRs: reviewed when a person with write access adds the `review-bot`
+  # label, or pushes to a PR that has it. This file comes from the PR's base
+  # branch and the scripts, prompts and configuration from the default branch;
+  # the PR's tree is read as data and never run.
   pull_request_target:
     types:
     - labeled
+    - synchronize
   workflow_dispatch:
     inputs:
       pr_number:
@@ -38,9 +39,11 @@ jobs:
               && github.event.pull_request.head.repo.fork == false
               && github.event.pull_request.draft == false)
           || (github.event_name == 'pull_request_target'
-              && github.event.label.name == 'review-bot'
               && github.event.pull_request.head.repo.full_name != github.repository
-              && github.event.pull_request.draft == false))
+              && github.event.pull_request.draft == false
+              && ((github.event.action == 'labeled' && github.event.label.name == 'review-bot')
+                  || (github.event.action == 'synchronize'
+                      && contains(github.event.pull_request.labels.*.name, 'review-bot')))))
     runs-on:
     - self-hosted
     - Linux
@@ -52,11 +55,15 @@ jobs:
       issues: read
     timeout-minutes: 30
     concurrency:
-      # Label events get a group per label, so adding an unrelated label can
-      # never cancel a review that is running for the same PR.
+      # Fork reviews share one group per PR, so a newer commit replaces the review
+      # of an older one. Other labels get their own group, so adding one can never
+      # cancel a review that is running for the same PR.
       group: >-
         reviewer-bot-${{ github.event.pull_request.number || inputs.pr_number }}${{
-        github.event_name == 'pull_request_target' && format('-label-{0}', github.event.label.name) || '' }}
+        github.event_name == 'pull_request_target'
+        && (github.event.action == 'labeled' && github.event.label.name != 'review-bot'
+        && format('-label-{0}', github.event.label.name) || '-fork')
+        || '' }}
       cancel-in-progress: true
     defaults:
       run:
