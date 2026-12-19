@@ -277,4 +277,126 @@ class DeltaSharingFileProfileProviderSuite extends SparkFunSuite {
 
     assert(profile.profileType == "bearer_token")
   }
+
+  test("bearer_token mandatory fields reject JSON null") {
+    val mandatoryFields = Seq(
+      "shareCredentialsVersion" -> "1",
+      "endpoint" -> """"foo"""",
+      "bearerToken" -> """"bar""""
+    )
+    for ((nullField, _) <- mandatoryFields) {
+      val fieldEntries = mandatoryFields.map { case (name, value) =>
+        val jsonValue = if (name == nullField) "null" else value
+        s""""$name": $jsonValue"""
+      }.mkString(",\n")
+      val profile =
+        s"""{
+           |  "type": "bearer_token",
+           |  $fieldEntries
+           |}""".stripMargin
+
+      val e = intercept[IllegalArgumentException] {
+        testProfile(profile, null)
+      }
+      assert(e.getMessage.contains(s"Cannot find the '$nullField' field in the profile"))
+    }
+  }
+
+  test("oauth_client_credentials mandatory fields reject JSON null") {
+    val mandatoryFields = Seq(
+      "shareCredentialsVersion" -> "2",
+      "endpoint" -> """"foo"""",
+      "tokenEndpoint" -> """"bar"""",
+      "clientId" -> """"abc"""",
+      "clientSecret" -> """"xyz""""
+    )
+    for ((nullField, _) <- mandatoryFields) {
+      val fieldEntries = mandatoryFields.map { case (name, value) =>
+        val jsonValue = if (name == nullField) "null" else value
+        s""""$name": $jsonValue"""
+      }.mkString(",\n")
+      val profile =
+        s"""{
+           |  "type": "oauth_client_credentials",
+           |  $fieldEntries
+           |}""".stripMargin
+
+      val e = intercept[IllegalArgumentException] {
+        testProfile(profile, null)
+      }
+      assert(e.getMessage.contains(s"Cannot find the '$nullField' field in the profile"))
+    }
+  }
+
+  test("optional expirationTime and scope handle JSON null") {
+    testProfile(
+      """{
+        |  "shareCredentialsVersion": 1,
+        |  "endpoint": "foo",
+        |  "bearerToken": "bar",
+        |  "expirationTime": null
+        |}
+        |""".stripMargin,
+      DeltaSharingProfile(
+        shareCredentialsVersion = Some(1),
+        endpoint = "foo",
+        bearerToken = "bar",
+        expirationTime = null
+      )
+    )
+
+    testProfile(
+      """{
+        |  "shareCredentialsVersion": 2,
+        |  "type": "oauth_client_credentials",
+        |  "endpoint": "foo",
+        |  "tokenEndpoint": "bar",
+        |  "clientId": "abc",
+        |  "clientSecret": "xyz",
+        |  "scope": null
+        |}
+        |""".stripMargin,
+      OAuthClientCredentialsDeltaSharingProfile(
+        shareCredentialsVersion = Some(2),
+        endpoint = "foo",
+        tokenEndpoint = "bar",
+        clientId = "abc",
+        clientSecret = "xyz",
+        scope = None
+      )
+    )
+  }
+
+  test("JSON null type defaults to bearer_token") {
+    testProfile(
+      """{
+        |  "shareCredentialsVersion": 1,
+        |  "type": null,
+        |  "endpoint": "foo",
+        |  "bearerToken": "bar"
+        |}
+        |""".stripMargin,
+      DeltaSharingProfile(
+        shareCredentialsVersion = Some(1),
+        endpoint = "foo",
+        bearerToken = "bar"
+      )
+    )
+  }
+
+  test("literal string \"null\" is preserved") {
+    testProfile(
+      """{
+        |  "shareCredentialsVersion": 1,
+        |  "endpoint": "foo",
+        |  "bearerToken": "null"
+        |}
+        |""".stripMargin,
+      DeltaSharingProfile(
+        shareCredentialsVersion = Some(1),
+        endpoint = "foo",
+        bearerToken = "null"
+      )
+    )
+  }
 }
