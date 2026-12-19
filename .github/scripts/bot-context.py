@@ -17,6 +17,9 @@ import sys
 
 MAINTAINER_PERMISSIONS = {"admin", "maintain", "write"}
 BOT_LOGINS = {"oss-reviewer-bot[bot]", "oss-engineer-bot[bot]"}
+# Turns on review for a fork PR. A review still needs a person with write access:
+# the one who adds the label, or the one who pushes to a PR that carries it.
+FORK_REVIEW_LABEL = "review-bot"
 
 
 def api(route: str) -> dict:
@@ -55,7 +58,25 @@ def prepare(mode: str, event_name: str, event: dict, actor: str, requested: str 
     repo = os.environ["GITHUB_REPOSITORY"]
     if event.get("repository", {}).get("full_name") != repo:
         raise ValueError("Event repository does not match the GitHub repository context")
-    if not is_maintainer(actor, event, allow_bot=mode in {"review", "review-followup", "engineer-followup"}):
+    # pull_request_target is the one trigger that serves fork PRs. It is accepted
+    # as a person adding the review label, or pushing to a PR that carries it.
+    # Who that person is, and which commit they acted on, are checked below.
+    fork = event_name == "pull_request_target"
+    action = event.get("action") if fork else None
+    if fork:
+        if mode != "review":
+            raise ValueError("pull_request_target is accepted for review only")
+        sender = event.get("sender") or {}
+        added = action == "labeled" and (event.get("label") or {}).get("name") == FORK_REVIEW_LABEL
+        if (not (added or action == "synchronize")
+                or sender.get("login") != actor or sender.get("type") != "User"):
+            return {"eligible": "false"}, {}
+    allow_bot = not fork and mode in {"review", "review-followup", "engineer-followup"}
+    if not is_maintainer(actor, event, allow_bot=allow_bot):
+        if fork:
+            print(f"::notice::A fork PR is reviewed when a person with write access adds the "
+                  f"{FORK_REVIEW_LABEL} label or pushes to a PR that has it. To review this "
+                  f"commit, a person with write access can remove the label and add it again.")
         return {"eligible": "false"}, {}
     if mode == "learning":
         return {"eligible": "true"}, {}
@@ -78,7 +99,10 @@ def prepare(mode: str, event_name: str, event: dict, actor: str, requested: str 
         }
     n = number(requested if event_name == "workflow_dispatch" else event.get("pull_request", {}).get("number", ""))
     pr = api(f"repos/{repo}/pulls/{n}")
-    if pr.get("state") != "open" or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo:
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    # pull_request_target serves fork PRs only (same-repository PRs are reviewed
+    # on every push); every other trigger serves same-repository PRs only.
+    if pr.get("state") != "open" or not head_repo or (head_repo != repo) != fork:
         return {"eligible": "false"}, {}
     if mode == "review" and pr.get("draft"):
         return {"eligible": "false"}, {}
@@ -87,12 +111,21 @@ def prepare(mode: str, event_name: str, event: dict, actor: str, requested: str 
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base)):
         raise ValueError("GitHub returned an invalid commit SHA")
+    env = {"PR_NUMBER": n, "HEAD_SHA": head, "PR_BASE_SHA": base,
+           "TRIGGER_COMMENT_ID": event.get("comment", {}).get("id", "")}
+    if fork:
+        # A push counts only while the PR carries the label.
+        if action == "synchronize" and FORK_REVIEW_LABEL not in {label["name"] for label in pr.get("labels", [])}:
+            return {"eligible": "false"}, {}
+        # The person acted on one commit; a later one needs its own label or push.
+        if ((event.get("pull_request") or {}).get("head") or {}).get("sha") != head:
+            print("::notice::The pull request has a newer commit than the one this run was "
+                  "started for. That commit is reviewed by its own run, if it has one.")
+            return {"eligible": "false"}, {}
+        return {"eligible": "true", "head": head, "base": base}, env
     branch = pr["head"]["ref"]
     subprocess.run(["git", "check-ref-format", "--branch", branch], check=True, capture_output=True)
-    return {"eligible": "true", "head": head, "base": base, "branch": branch}, {
-        "PR_NUMBER": n, "HEAD_SHA": head, "PR_BASE_SHA": base,
-        "TRIGGER_COMMENT_ID": event.get("comment", {}).get("id", ""),
-    }
+    return {"eligible": "true", "head": head, "base": base, "branch": branch}, env
 
 
 def main() -> int:
@@ -101,7 +134,8 @@ def main() -> int:
     args = parser.parse_args()
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     name = os.environ["GITHUB_EVENT_NAME"]
-    if name not in {"pull_request", "pull_request_review_comment", "issues", "workflow_dispatch", "schedule"}:
+    if name not in {"pull_request", "pull_request_target", "pull_request_review_comment", "issues",
+                    "workflow_dispatch", "schedule"}:
         raise ValueError("Unsupported trigger")
     # The schedule is declared on the default branch, not a user-controlled ref.
     # Use the runner-provided repository context: schedule payloads need not
