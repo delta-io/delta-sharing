@@ -315,6 +315,22 @@ class OpConverterSuite extends SparkFunSuite {
     assert(op.children(0).asInstanceOf[ColumnOp].valueType == OpDataTypes.TimestampType)
     assert(op.children(1).asInstanceOf[LiteralOp].valueType == OpDataTypes.TimestampType)
     assert(op.children(1).asInstanceOf[LiteralOp].value == tsStr)
+
+    // Microsecond values, including ones before the epoch, must be preserved exactly.
+    val cases = Seq(
+      1686112023234567L -> "2023-06-07T04:27:03.234567Z",
+      -1L -> "1969-12-31T23:59:59.999999Z",
+      -1000001L -> "1969-12-31T23:59:58.999999Z",
+      0L -> "1970-01-01T00:00:00Z"
+    )
+    val converted = cases.map { case (micros, _) =>
+      val sqlMicrosEq = SqlEqualTo(sqlColumn, SqlCast(SqlLiteral(micros, SqlLongType),
+        SqlTimestampType))
+      val microsOp = OpConverter.convert(Seq(sqlMicrosEq)).get.asInstanceOf[EqualOp]
+      microsOp.validate(true)
+      microsOp.children(1).asInstanceOf[LiteralOp].value
+    }
+    assert(converted == cases.map(_._2))
   }
 
   test("In test") {

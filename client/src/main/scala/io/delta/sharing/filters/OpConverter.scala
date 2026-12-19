@@ -216,8 +216,12 @@ object OpConverter extends Logging {
     sqlType match {
       case SqlTimestampType =>
         // Literal expressions store timestamp in microseconds as its value.
-        // We convert it to jave.time.Instant, which formats it to ISO-8601 representation.
-        java.time.Instant.ofEpochMilli(lit.value.asInstanceOf[Long] / 1000).toString()
+        // We convert it to java.time.Instant, which formats it to ISO-8601 representation.
+        val micros = lit.value.asInstanceOf[Long]
+        java.time.Instant.ofEpochSecond(
+          Math.floorDiv(micros, 1000000L),
+          Math.floorMod(micros, 1000000L) * 1000L
+        ).toString()
       case _ => lit.toString
     }
   }
