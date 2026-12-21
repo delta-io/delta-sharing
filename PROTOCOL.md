@@ -3339,7 +3339,7 @@ Configuration hadoopConf = new Configuration();
 // Per bucket, since credentials are issued per location
 hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
 hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.access.key", "YOUR_ACCESS_KEY_ID");
-hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.secret.key", "YOUR_SECRET_ACCESS_KEY")
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.secret.key", "YOUR_SECRET_ACCESS_KEY");
 hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.session.token", "YOUR_SESSION_TOKEN");
 // Only for S3-compatible storage, from s3Endpoint, s3Region and s3PathStyleAccess
 hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.endpoint", "YOUR_S3_ENDPOINT");
