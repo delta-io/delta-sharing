@@ -3066,7 +3066,7 @@ The `location` field is optional and specifies the location URL path to generate
 <td>Response Body</td>
 <td>
 
-Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` should be defined.
+Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken`, `r2Credentials` should be defined.
 
 ```json
 {
@@ -3075,13 +3075,21 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` shou
     "awsTempCredentials": {
       "accessKeyId": "string",
       "secretAccessKey": "string",
-      "sessionToken": "string"
+      "sessionToken": "string",
+      "s3Endpoint": "string",
+      "s3Region": "string",
+      "s3PathStyleAccess": true
     },
     "azureUserDelegationSas": {
       "sasToken": "string"
     },
     "gcpOauthToken": {
       "oauthToken": "string"
+    },
+    "r2Credentials": {
+      "accessKeyId": "string",
+      "secretAccessKey": "string",
+      "sessionToken": "string"
     },
     "expirationTime": 1234567890000
   }
@@ -3271,7 +3279,7 @@ content-type: application/x-ndjson; charset=utf-8
 
 #### TemporaryCredentials
 
-Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` should be defined. Their definitions follow Unity Catalog OSS [models and APIs](https://github.com/unitycatalog/unitycatalog/blob/main/api/Apis/TemporaryCredentialsApi.md).
+Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken`, `r2Credentials` should be defined. Except for `r2Credentials` and the S3-compatible fields of `AwsCredentials`, their definitions follow Unity Catalog OSS [models and APIs](https://github.com/unitycatalog/unitycatalog/blob/main/api/Apis/TemporaryCredentialsApi.md).
 
 | Name | Type | Description | Optional/Required |
 |---|---|---|---|
@@ -3279,6 +3287,7 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` shou
 | awsTempCredentials | AwsCredentials | | Optional |
 | azureUserDelegationSas | AzureUserDelegationSAS | | Optional |
 | gcpOauthToken | GcpOauthToken | | Optional |
+| r2Credentials | R2Credentials | | Optional |
 | expirationTime | Long | Server time when the credential will expire, in epoch milliseconds. The API client is advised to cache the credential given this expiration time. | Required |
 
 #### AwsCredentials
@@ -3288,6 +3297,11 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` shou
 | accessKeyId | String | The access key ID that identifies the temporary credentials. | Required |
 | secretAccessKey | String | The secret access key that can be used to sign AWS API requests. | Required |
 | sessionToken | String | The token that users must pass to AWS API to use the temporary credentials. | Required |
+| s3Endpoint | String | Endpoint of the S3-compatible storage the credentials are for, such as `https://s3.example.com`. Absent for AWS S3. | Optional |
+| s3Region | String | Region to sign requests for. Required when `s3Endpoint` is present; may also be set for AWS S3. | Optional |
+| s3PathStyleAccess | Boolean | Whether requests name the bucket in the path (`true`) rather than in the host name (`false`). Required when `s3Endpoint` is present, absent otherwise. | Optional |
+
+A client that does not support `s3Endpoint` must not use credentials that set it. It can read the table with URL access if the table's `accessModes` contains `url`.
 
 #### AzureUserDelegationSAS
 
@@ -3301,6 +3315,16 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken` shou
 |---|---|---|---|
 | oauthToken | String | Gcp Token | Required |
 
+#### R2Credentials
+
+| Name | Type | Description | Notes |
+|---|---|---|---|
+| accessKeyId | String | The access key ID that identifies the temporary credentials. | Required |
+| secretAccessKey | String | The secret access key that can be used to sign Cloudflare R2 requests. | Required |
+| sessionToken | String | The token that users must pass to Cloudflare R2 to use the temporary credentials. | Required |
+
+The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`.
+
 #### Delta Kernel Example
 
 To load a table shared with driectory access using Delta Kernel, follow these steps from the [Delta Kernel documentation](https://delta-docs-incubator.netlify.app/delta-kernel/). The [Hadoop](https://hadoop.apache.org/docs/stable/hadoop-aws/tools/hadoop-aws/index.html#Authentication_properties) configuration needs to be modified to contain the credentials used to authenticate with the cloud provider.
@@ -3312,10 +3336,16 @@ import org.apache.hadoop.conf.Configuration;
 
 String myTablePath = "s3://some/path/to/table";
 Configuration hadoopConf = new Configuration();
-hadoopConf.set("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
-hadoopConf.set("fs.s3a.access.key", "YOUR_ACCESS_KEY_ID");
-hadoopConf.set("fs.s3a.secret.key", "YOUR_SECRET_ACCESS_KEY")
-hadoopConf.set("fs.s3a.session.token", "YOUR_SESSION_TOKEN");
+// Per bucket, since credentials are issued per location
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.access.key", "YOUR_ACCESS_KEY_ID");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.secret.key", "YOUR_SECRET_ACCESS_KEY");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.session.token", "YOUR_SESSION_TOKEN");
+// Only for S3-compatible storage, from s3Endpoint, s3Region and s3PathStyleAccess
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.endpoint", "YOUR_S3_ENDPOINT");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.endpoint.region", "YOUR_S3_REGION");
+hadoopConf.set("fs.s3a.bucket.YOUR_BUCKET.path.style.access", "YOUR_S3_PATH_STYLE_ACCESS");
+// For R2, read s3a://<bucket>/<path> from endpoint https://<account_id>.r2.cloudflarestorage.com, region auto
 Engine myEngine = DefaultEngine.create(hadoopConf);
 Table myTable = Table.forPath(myEngine, myTablePath);
 ...
