@@ -3029,9 +3029,6 @@ This API returns Cloud Tokens, which are directory (prefix) based STS tokens tha
 `Authorization: Bearer {token}`
 
 Optional: `Content-Type: application/json; charset=utf-8`
-
-Optional: `delta-sharing-capabilities: storagetypes=s3compatible,r2`, see
-[storageTypes](#storagetypes) for details.
 </td>
 </tr>
 <tr>
@@ -3304,7 +3301,7 @@ Only one of `awsTempCredentials`, `azureUserDelegationSas`, `gcpOauthToken`, `r2
 | s3Region | String | Region to sign requests for. Required when `s3Endpoint` is present; may also be set for AWS S3. | Optional |
 | s3PathStyleAccess | Boolean | Whether requests name the bucket in the path (`true`) rather than in the host name (`false`). Required when `s3Endpoint` is present, absent otherwise. | Optional |
 
-A server returns `s3Endpoint` only to a client that sets `storagetypes=s3compatible`, see [storageTypes](#storagetypes).
+A client that does not support `s3Endpoint` must not use credentials that set it. It can read the table with URL access if the table's `accessModes` contains `url`.
 
 #### AzureUserDelegationSAS
 
@@ -3326,7 +3323,7 @@ A server returns `s3Endpoint` only to a client that sets `storagetypes=s3compati
 | secretAccessKey | String | The secret access key that can be used to sign Cloudflare R2 requests. | Required |
 | sessionToken | String | The token that users must pass to Cloudflare R2 to use the temporary credentials. | Required |
 
-The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`. A server returns `r2Credentials` only to a client that sets `storagetypes=r2`, see [storageTypes](#storagetypes).
+The endpoint is the host of the credentials' `location`, which has the form `r2://<bucket>@<account_id>.r2.cloudflarestorage.com/<path>`; requests are signed for region `auto`.
 
 #### Delta Kernel Example
 
@@ -3365,8 +3362,7 @@ Example: "responseformat=delta;readerfeatures=deletionvectors,columnmapping". Al
 be case-insensitive when processed by the server.
 
 This header can be used in the request for [Query Table Metadata](#query-table-metadata), 
-[Query Table](#read-data-from-a-table), [Query Table Changes](#read-change-data-feed-from-a-table), and
-[Generate Temporary Table Credential](#generate-temporary-table-credential).
+[Query Table](#read-data-from-a-table), and [Query Table Changes](#read-change-data-feed-from-a-table).
 
 ### Unrecognized Capabilities
 New capabilities are added to the header over time, so a server may receive a capability from a newer
@@ -3522,23 +3518,6 @@ When submitting an asynchronous query, the client should include an idempotency 
 deduplicate retried submissions so that a client that retries a submission (for example after a network
 error) is mapped to the same `queryId` rather than starting a duplicate query.
 
-
-### storageTypes
-The key is `storagetypes` and the values are `s3compatible` and `r2`, i.e. `storagetypes=s3compatible,r2`.
-
-This header can be used in the request for [Generate Temporary Table Credential](#generate-temporary-table-credential).
-It lists the storage, besides AWS S3, Azure and GCS, that the client can read with temporary credentials:
-
-- s3compatible: The client reads `s3Endpoint`, `s3Region` and `s3PathStyleAccess` in `AwsCredentials` and sends
-requests to `s3Endpoint`.
-- r2: The client reads `R2Credentials`.
-
-A server ignores values it does not recognize.
-
-A server must not return `s3Endpoint` to a client that did not set `s3compatible`, nor `r2Credentials` to a client
-that did not set `r2`. For a table on such storage, it returns 400 instead. A client that does not set
-`s3compatible` would otherwise send the access key ID, session token, bucket name and object keys to AWS S3.
-A client that gets 400 falls back to URL access if the table's `accessModes` contains `url`, or fails the request.
 
 ## File ID Hash Header
 
