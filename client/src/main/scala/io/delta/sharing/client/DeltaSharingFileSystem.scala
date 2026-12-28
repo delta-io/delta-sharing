@@ -201,10 +201,24 @@ private[sharing] object DeltaSharingFileSystem {
     val encodedPath = path.toString
       .stripPrefix(s"$SCHEME:///")
       .stripPrefix(s"$SCHEME:/")
-    val Array(encodedTablePath, encodedFileId, sizeString) = encodedPath.split("/")
-    DeltaSharingPath(
-      URLDecoder.decode(encodedTablePath, "UTF-8"),
-      URLDecoder.decode(encodedFileId, "UTF-8"),
-      sizeString.toLong)
+    // Errors omit path contents: the table path can contain the profile file location.
+    encodedPath.split("/") match {
+      case Array(encodedTablePath, encodedFileId, sizeString) =>
+        val fileSize = try sizeString.toLong catch {
+          case e: NumberFormatException =>
+            throw new IllegalArgumentException(
+              s"Invalid $SCHEME path (scheme: ${path.toUri.getScheme}): the file size " +
+                "segment is not a valid number.", e)
+        }
+        DeltaSharingPath(
+          URLDecoder.decode(encodedTablePath, "UTF-8"),
+          URLDecoder.decode(encodedFileId, "UTF-8"),
+          fileSize)
+      case segments =>
+        throw new IllegalArgumentException(
+          s"Invalid $SCHEME path (scheme: ${path.toUri.getScheme}): expected 3 '/'-separated " +
+            s"segments <table path>/<file id>/<size> after the $SCHEME:/// prefix, found " +
+            s"${segments.length}. The path may have been URL-decoded more times than encoded.")
+    }
   }
 }
