@@ -353,7 +353,7 @@ class DataSharingRestClient:
         if page_token is not None:
             data["pageToken"] = page_token
 
-        with self._get_internal(f"/shares/{share.name}/schemas", data) as lines:
+        with self._get_internal(f"/shares/{quote(share.name, safe='')}/schemas", data) as lines:
             schemas_json = json.loads(next(lines))
             return ListSchemasResponse(
                 schemas=[
@@ -373,7 +373,8 @@ class DataSharingRestClient:
             data["pageToken"] = page_token
 
         with self._get_internal(
-            f"/shares/{schema.share}/schemas/{schema.name}/tables", data
+            f"/shares/{quote(schema.share, safe='')}/schemas/{quote(schema.name, safe='')}/tables",
+            data,
         ) as lines:
             tables_json = json.loads(next(lines))
             return ListTablesResponse(
@@ -391,17 +392,24 @@ class DataSharingRestClient:
         if page_token is not None:
             data["pageToken"] = page_token
 
-        with self._get_internal(f"/shares/{share.name}/all-tables", data) as lines:
+        with self._get_internal(f"/shares/{quote(share.name, safe='')}/all-tables", data) as lines:
             tables_json = json.loads(next(lines))
             return ListAllTablesResponse(
                 tables=[Table.from_json(table_json) for table_json in tables_json.get("items", [])],
                 next_page_token=tables_json.get("nextPageToken", None),
             )
 
+    @staticmethod
+    def _table_path(table: Table) -> str:
+        return (
+            f"/shares/{quote(table.share, safe='')}/schemas/{quote(table.schema, safe='')}"
+            f"/tables/{quote(table.name, safe='')}"
+        )
+
     @retry_with_exponential_backoff
     def query_table_metadata(self, table: Table) -> QueryTableMetadataResponse:
         with self._get_internal(
-            f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/metadata",
+            f"{self._table_path(table)}/metadata",
             return_headers=True,
         ) as values:
             headers = values[0]
@@ -493,7 +501,7 @@ class DataSharingRestClient:
         table: Table,
         starting_timestamp: Optional[str] = None,
     ) -> QueryTableVersionResponse:
-        query_str = f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/version"
+        query_str = f"{self._table_path(table)}/version"
         if starting_timestamp is not None:
             query_str += f"?startingTimestamp={quote(starting_timestamp)}"
         with self._get_internal(query_str, return_headers=True) as values:
@@ -530,7 +538,7 @@ class DataSharingRestClient:
             data["timestamp"] = timestamp
 
         with self._post_internal(
-            f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/query",
+            f"{self._table_path(table)}/query",
             data=data,
             return_headers=True,
             headers=self.__request_capabilities_headers(
@@ -569,7 +577,7 @@ class DataSharingRestClient:
 
     @retry_with_exponential_backoff
     def list_table_changes(self, table: Table, cdfOptions: CdfOptions) -> ListTableChangesResponse:
-        query_str = f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/changes?"
+        query_str = f"{self._table_path(table)}/changes?"
 
         # Add cdf options.
         # We do not validate the CDF options here since the server will perform validations anyways.
