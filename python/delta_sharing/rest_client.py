@@ -468,7 +468,7 @@ class DataSharingRestClient:
 
         try:
             with self._get_internal(
-                f"/shares/{table.share}/schemas/{table.schema}/tables/{table.name}/metadata",
+                f"{self._table_path(table)}/metadata",
                 data or None,
                 return_headers=True,
             ) as values:

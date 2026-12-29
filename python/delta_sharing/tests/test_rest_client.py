@@ -46,7 +46,8 @@ from delta_sharing.tests.conftest import ENABLE_INTEGRATION, SKIP_MESSAGE
 
 
 @pytest.mark.parametrize(
-    "operation", ["schemas", "tables", "all", "metadata", "version", "query", "changes"]
+    "operation",
+    ["schemas", "tables", "all", "metadata", "autoresolve", "version", "query", "changes"],
 )
 def test_identifiers_round_trip_through_prepared_request(rest_client, monkeypatch, operation):
     share = "share#?+/%2F&= é"
@@ -74,6 +75,8 @@ def test_identifiers_round_trip_through_prepared_request(rest_client, monkeypatc
             rest_client.list_all_tables(Share(share), page_token=token)
         elif operation == "metadata":
             rest_client.query_table_metadata(table)
+        elif operation == "autoresolve":
+            rest_client.autoresolve_query_format(table)
         elif operation == "version":
             rest_client.query_table_version(table, starting_timestamp=timestamp)
         elif operation == "query":
@@ -94,7 +97,7 @@ def test_identifiers_round_trip_through_prepared_request(rest_client, monkeypatc
         if operation != "schemas":
             expected += [schema, "tables"]
             if operation != "tables":
-                expected += [name, operation]
+                expected += [name, "metadata" if operation == "autoresolve" else operation]
     assert segments == expected
     assert parsed.fragment == ""
     assert sent.method == ("POST" if operation == "query" else "GET")
