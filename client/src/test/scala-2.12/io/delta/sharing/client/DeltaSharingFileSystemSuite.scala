@@ -81,6 +81,16 @@ class DeltaSharingFileSystemSuite extends SparkFunSuite {
     assert(!e.getMessage.contains("encodedTablePath"))
   }
 
+  test("decode rejects a segment that is not validly URL-encoded") {
+    val e = intercept[IllegalArgumentException] {
+      decode(new Path(s"$SCHEME:///secretTable%zz/id/100"))
+    }
+    assert(e.getMessage.contains("table path segment is not validly URL-encoded"))
+    assert(e.getCause == null)
+    assert(!e.getMessage.contains("secretTable"))
+    assert(!e.getMessage.contains("zz"))
+  }
+
   test("file system should be cached") {
     val tablePath = "https://delta.io/foo"
     val actions: Seq[FileAction] = Seq(
