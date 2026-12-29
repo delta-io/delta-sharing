@@ -27,6 +27,35 @@ import io.delta.sharing.client.util.RetryUtils._
 import io.delta.sharing.spark.{DeltaSharingServerException, MissingEndStreamActionException}
 
 class RetryUtilsSuite extends SparkFunSuite {
+  test("retry logs preserve failure context without exception messages or causes") {
+    val originalSleeper = RetryUtils.sleeper
+    try {
+      for (status <- Seq(503, 403)) {
+        val sleeps = new ArrayBuffer[Long]()
+        RetryUtils.sleeper = sleeps.append(_)
+        val marker = "https://storage.invalid/file?sig=TEST_ONLY_SIGNATURE"
+        val failure = new UnexpectedHttpStatus(marker, status)
+        failure.initCause(new IOException(marker))
+        val appender = new LogAppender("safe-retry-logs", 100)
+        withLogAppender(appender) {
+          val actual = intercept[UnexpectedHttpStatus] {
+            runWithExponentialBackoff(1) { throw failure }
+          }
+          assert(actual eq failure)
+          assert(actual.getMessage == marker)
+        }
+        assert(sleeps.toSeq == (if (status == 503) Seq(1000L) else Seq.empty))
+        val messages = appender.loggingEvents.map(_.getMessage.getFormattedMessage).mkString("\n")
+        assert(!messages.contains("TEST_ONLY_SIGNATURE"))
+        assert(messages.contains("UnexpectedHttpStatus"))
+        assert(messages.contains(s"HTTP status: $status"))
+        assert(appender.loggingEvents.forall(_.getThrown == null))
+      }
+    } finally {
+      RetryUtils.sleeper = originalSleeper
+    }
+  }
+
   test("shouldRetry") {
     assert(shouldRetry(new UnexpectedHttpStatus("error", 429)))
     assert(shouldRetry(new UnexpectedHttpStatus("error", 500)))

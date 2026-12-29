@@ -15,6 +15,7 @@
 #
 from contextlib import contextmanager
 import json
+import logging
 import re
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
@@ -43,6 +44,40 @@ from delta_sharing.rest_client import (
     retry_with_exponential_backoff,
 )
 from delta_sharing.tests.conftest import ENABLE_INTEGRATION, SKIP_MESSAGE
+
+
+@pytest.mark.parametrize("kind", ["http", "server", "connection"])
+def test_retry_logs_failure_type_and_status_without_secret_message(rest_client, caplog, kind):
+    marker = "https://storage.invalid/file?sig=TEST_ONLY_SIGNATURE"
+    if kind == "http":
+        response = Response()
+        response.status_code = 503
+        failure = HTTPError(marker, response=response)
+    elif kind == "server":
+        failure = DeltaSharingServerError(marker, status_code=503)
+    else:
+        failure = ConnectionError(marker)
+
+    class Client(DataSharingRestClient):
+        @retry_with_exponential_backoff
+        def fail(self):
+            raise failure
+
+    client = Client(rest_client._profile, num_retries=1)
+    sleeps = []
+    client._sleeper = sleeps.append
+    try:
+        with caplog.at_level(logging.INFO), pytest.raises(type(failure)) as caught:
+            client.fail()
+        assert caught.value is failure
+        assert marker in str(caught.value)
+        assert sleeps == [100]
+        assert marker not in caplog.text
+        assert "TEST_ONLY_SIGNATURE" not in caplog.text
+        assert type(failure).__name__ in caplog.text
+        assert f"HTTP status: {None if kind == 'connection' else 503}" in caplog.text
+    finally:
+        client.close()
 
 
 def test_retry(rest_client: DataSharingRestClient):

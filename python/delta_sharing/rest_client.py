@@ -127,7 +127,17 @@ def retry_with_exponential_backoff(func):
                 return func(self, *arg, **kwargs)
             except Exception as e:
                 if self._should_retry(e) and times_retried <= self._num_retries:
-                    logging.info(f"Sleeping {sleep_ms} to retry because of error {e}")
+                    status = None
+                    if isinstance(e, HTTPError) and e.response is not None:
+                        status = e.response.status_code
+                    elif isinstance(e, DeltaSharingServerError):
+                        status = e.status_code
+                    logging.info(
+                        "Sleeping %s ms to retry after %s (HTTP status: %s)",
+                        sleep_ms,
+                        type(e).__name__,
+                        status,
+                    )
                     self._sleeper(sleep_ms)
                     sleep_ms *= 2
                 elif self._error_on_expired_token(e):

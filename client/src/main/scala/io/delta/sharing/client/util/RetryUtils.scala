@@ -44,20 +44,25 @@ private[sharing] object RetryUtils extends Logging {
         case e: Exception =>
           val totalDuration = System.currentTimeMillis() - startTime
           val retryDuration = System.currentTimeMillis() - retryStartTime
+          // Exception messages and causes can contain response bodies with credentials or URLs.
+          val failure = e match {
+            case DeltaSharingExceptionWithErrorCode(Some(statusCode)) =>
+              s"${e.getClass.getName}, HTTP status: $statusCode"
+            case _ => e.getClass.getName
+          }
           logError(
             "Error during retry attempt " + times + ", retryDuration=" + retryDuration +
-            ", totalDuration=" + totalDuration + " : " + e.getMessage,
-            e
+            ", totalDuration=" + totalDuration + " : " + failure
           )
           // Call custom error handler if provided
           onError.foreach(_(e))
 
           if (shouldRetry(e) && times <= numRetries && totalDuration <= maxDurationMillis) {
-            logWarning(s"Sleeping $sleepMs ms to retry on error: ${e.getMessage}.")
+            logWarning(s"Sleeping $sleepMs ms to retry on error: $failure.")
             sleeper(sleepMs)
             sleepMs *= 2
           } else {
-            logError(s"Not retrying delta sharing rpc on error: ${e.getMessage}.")
+            logError(s"Not retrying delta sharing rpc on error: $failure.")
             throw e
           }
       }
