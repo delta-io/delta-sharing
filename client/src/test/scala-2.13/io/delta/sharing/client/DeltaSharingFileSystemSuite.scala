@@ -18,6 +18,7 @@ package io.delta.sharing.client
 
 import jakarta.servlet.http.{HttpServlet, HttpServletRequest, HttpServletResponse}
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.http.client.methods.{HttpGet, HttpPost}
 import org.apache.http.client.utils.URIBuilder
 import org.apache.http.entity.StringEntity
@@ -46,6 +47,47 @@ class DeltaSharingFileSystemSuite extends SparkFunSuite {
       assert(decode(encode(tablePath, action)) ==
         DeltaSharingPath("https://delta.io/foo", action.id, action.size))
     })
+  }
+
+  test("decode round-trips table paths with reserved characters") {
+    val tablePath = "s3://bucket/my profile%20dir/config.share#share.schema.table"
+    val action = AddFile("unused", "id/with+chars", Map.empty, 123)
+    assert(decode(encode(tablePath, action)) == DeltaSharingPath(tablePath, action.id, 123))
+  }
+
+  test("decode rejects paths without exactly three segments") {
+    val tablePath = "https://delta.io/foo"
+    val validPath = encode(tablePath, AddFile("unused", "id", Map.empty, 100))
+    // Simulates an extra URL decode that turns the encoded '/' in the table path into separators.
+    val overDecoded = new Path(java.net.URLDecoder.decode(validPath.toString, "UTF-8"))
+    val tooMany = intercept[IllegalArgumentException] { decode(overDecoded) }
+    assert(tooMany.getMessage.contains("expected 3 '/'-separated segments"))
+    assert(tooMany.getMessage.contains("found 5"))
+    assert(!tooMany.getMessage.contains("delta.io"))
+
+    val tooFew = intercept[IllegalArgumentException] {
+      decode(new Path(s"$SCHEME:///encodedTablePath/100"))
+    }
+    assert(tooFew.getMessage.contains("found 2"))
+  }
+
+  test("decode rejects a non-numeric file size") {
+    val e = intercept[IllegalArgumentException] {
+      decode(new Path(s"$SCHEME:///encodedTablePath/id/notANumber"))
+    }
+    assert(e.getMessage.contains("file size segment is not a valid number"))
+    assert(e.getCause.isInstanceOf[NumberFormatException])
+    assert(!e.getMessage.contains("encodedTablePath"))
+  }
+
+  test("decode rejects a segment that is not validly URL-encoded") {
+    val e = intercept[IllegalArgumentException] {
+      decode(new Path(s"$SCHEME:///secretTable%zz/id/100"))
+    }
+    assert(e.getMessage.contains("table path segment is not validly URL-encoded"))
+    assert(e.getCause == null)
+    assert(!e.getMessage.contains("secretTable"))
+    assert(!e.getMessage.contains("zz"))
   }
 
   test("file system should be cached") {

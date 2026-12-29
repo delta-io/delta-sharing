@@ -201,10 +201,35 @@ private[sharing] object DeltaSharingFileSystem {
     val encodedPath = path.toString
       .stripPrefix(s"$SCHEME:///")
       .stripPrefix(s"$SCHEME:/")
-    val Array(encodedTablePath, encodedFileId, sizeString) = encodedPath.split("/")
-    DeltaSharingPath(
-      URLDecoder.decode(encodedTablePath, "UTF-8"),
-      URLDecoder.decode(encodedFileId, "UTF-8"),
-      sizeString.toLong)
+    // Errors omit path contents: the table path can contain the profile file location.
+    encodedPath.split("/") match {
+      case Array(encodedTablePath, encodedFileId, sizeString) =>
+        val fileSize = try sizeString.toLong catch {
+          case e: NumberFormatException =>
+            throw new IllegalArgumentException(
+              s"Invalid $SCHEME path (scheme: ${path.toUri.getScheme}): the file size " +
+                "segment is not a valid number.", e)
+        }
+        DeltaSharingPath(
+          decodeSegment(path, encodedTablePath, "table path"),
+          decodeSegment(path, encodedFileId, "file id"),
+          fileSize)
+      case segments =>
+        throw new IllegalArgumentException(
+          s"Invalid $SCHEME path (scheme: ${path.toUri.getScheme}): expected 3 '/'-separated " +
+            s"segments <table path>/<file id>/<size> after the $SCHEME:/// prefix, found " +
+            s"${segments.length}. The path is malformed: it may have been URL-decoded more " +
+            s"times than it was encoded, or it was not produced by the Delta Sharing client.")
+    }
+  }
+
+  private def decodeSegment(path: Path, segment: String, segmentName: String): String = {
+    try URLDecoder.decode(segment, "UTF-8") catch {
+      // Drop the cause: URLDecoder's message can quote part of the segment.
+      case _: IllegalArgumentException =>
+        throw new IllegalArgumentException(
+          s"Invalid $SCHEME path (scheme: ${path.toUri.getScheme}): the $segmentName " +
+            "segment is not validly URL-encoded.")
+    }
   }
 }
