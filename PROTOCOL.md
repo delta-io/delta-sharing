@@ -3488,6 +3488,93 @@ When submitting an asynchronous query, the client should include an idempotency 
 deduplicate retried submissions so that a client that retries a submission (for example after a network
 error) is mapped to the same `queryId` rather than starting a duplicate query.
 
+### versionlessCDF
+The key is `versionlesscdf` and the value is `true` or `false`, i.e. `versionlesscdf=true`.
+
+Some shared tables, such as views, have a change data feed but no table versions for it. Their change
+data feed is *versionless*: the server returns data files that already contain the change rows, and the
+response is not tied to a table version. A change data feed that is not versionless is called *regular*
+below. `versionlesscdf` lets a server tell a client that the change data feed of a table is versionless,
+and lets a client tell a server that it can read one.
+
+The rest of this section applies to servers and clients that implement the capability.
+
+**Request.** A client sets `versionlesscdf=true` in the request for
+[Query Table Changes](#read-change-data-feed-from-a-table) to indicate that it can process a
+versionless change data feed. A client that cannot process one for a given query, for example a
+streaming query, does not set it. The capability has no meaning on other requests, and a client
+should not send it on them.
+
+**Response.** A server sets `versionlesscdf=true` in the `delta-sharing-capabilities` response header of:
+
+- [Query Table Metadata](#query-table-metadata), when the change data feed of the table is
+  versionless. The server must set it regardless of the capabilities in the request, so that a client
+  can determine how to read the change data feed before it calls Query Table Changes. The rest of the
+  metadata response is unchanged: it still includes the `Delta-Table-Version` header, and its schema
+  does not include the change data feed columns.
+- [Query Table Changes](#read-change-data-feed-from-a-table), when the response is a versionless
+  change data feed.
+
+A server should return the same value on both APIs for the same table. A client that calls both
+APIs for the same query and receives different values must fail the query.
+
+A versionless Query Table Changes response differs from a regular one as follows:
+
+- It does not include the `Delta-Table-Version` response header. A client must treat a response
+  that has both `versionlesscdf=true` and `Delta-Table-Version`, or neither, as an error.
+- After the protocol and metadata lines, and apart from an optional
+  [EndStreamAction](#endstreamaction), it contains only data files. With `responseformat=parquet`
+  each is a [File](#file) (`file`), instead of the `add`, `cdf` and `remove` actions of a regular
+  change data feed. With `responseformat=delta` each is a
+  [File in Delta Format](#file-in-delta-format) whose `deltaSingleAction` is an `add`. It contains
+  no additional metadata or protocol lines, even if `includeHistoricalMetadata` or
+  `includeHistoricalProtocol` is set.
+- A client must not interpret `version` or `timestamp` on these files as the version or timestamp
+  of a change. A server should omit them.
+- The schema in the metadata line is the schema of the data files. In addition to the columns of
+  the table, it includes the columns `_change_type` (`string`) and `_commit_timestamp`
+  (`timestamp`), which are stored in the files, and it has no `_commit_version` column. Unlike a
+  regular change data feed, where `_commit_timestamp` is a Long in milliseconds, here it is a
+  `timestamp` column.
+- For a paginated query, a server must return the same `versionlesscdf` value on every page and
+  must not include the `Delta-Table-Version` header on any page. A client must treat a page that
+  differs as an error.
+
+The request for a versionless change data feed must set `startingTimestamp` and may set
+`endingTimestamp`. If `endingTimestamp` is not set, the response includes changes up to the latest
+available change. A server must return an HTTP 400 error for a request on such a table that sets
+`startingVersion` or `endingVersion`, or that does not set `startingTimestamp`.
+
+**Compatibility**
+
+<table>
+<tr>
+<th>Client/Server</th>
+<th>Server that doesn't recognize the capability</th>
+<th>Server that recognizes the capability</th>
+</tr>
+<tr>
+<th>Client that doesn't set versionlesscdf=true</th>
+<td>The server returns a regular change data feed response.</td>
+<td>For a table whose change data feed is versionless, Query Table Changes must return an HTTP 400
+error, regardless of the requested <code>responseformat</code>. For other tables the server returns a regular change data feed response. Query Table Metadata
+still sets <code>versionlesscdf=true</code> in the response when it applies, and a client that
+doesn't recognize it ignores it.
+</td>
+</tr>
+<tr>
+<th>Client that sets versionlesscdf=true</th>
+<td>The capability is ignored by the server, which returns a regular change data feed response. The
+client must be able to process a response without <code>versionlesscdf=true</code>.
+</td>
+<td>For a table whose change data feed is versionless, the server sets
+<code>versionlesscdf=true</code> in the response header and returns a versionless change data feed.
+For other tables it returns a regular change data feed response, without
+<code>versionlesscdf=true</code>.
+</td>
+</tr>
+</table>
+
 
 ## File ID Hash Header
 
