@@ -372,7 +372,7 @@ class DeltaSharingRestClient(
       table = getFullTableName(table)
     )
     if (response.lines.size != 2) {
-      logFirstKLines(response.lines, "getMetadata", 10, target)
+      logUnexpectedResponse(response.lines, "getMetadata")
       throw new IllegalStateException(s"received more than two lines:${response.lines.size}," +
         getDsQueryIdForLogging)
     }
@@ -419,23 +419,13 @@ class DeltaSharingRestClient(
     }
   }
 
-  private def logFirstKLines(
+  private def logUnexpectedResponse(
       lines: Seq[String],
-      methodName: String,
-      linesToLog: Int,
-      targetUrl: String
+      methodName: String
   ): Unit = {
-    val firstKLines = lines
-      .take(linesToLog)
-      .zipWithIndex
-      .map {
-        case (line, index) => s"Line ${index + 1}: $line"
-      }
-      .mkString("\n")
     logError(
-      s"[$methodName] Unexpected line format or count. " +
-      s"Showing up to first $linesToLog lines:\n$firstKLines" +
-      s" targetUrl $targetUrl" + getDsQueryIdForLogging
+      s"[$methodName] Unexpected response line format or count: ${lines.size} lines." +
+        getDsQueryIdForLogging
     )
   }
 
@@ -533,11 +523,9 @@ class DeltaSharingRestClient(
       if (action.file != null) {
         files.append(action.file)
       } else {
-        logFirstKLines(
+        logUnexpectedResponse(
           lines,
-          s"getFiles(versionAsOf-$versionAsOf, timestampAsOf-$timestampAsOf)",
-          10,
-          target
+          s"getFiles(versionAsOf-$versionAsOf, timestampAsOf-$timestampAsOf)"
         )
         throw new IllegalStateException(
           s"Expecting file actions but got ${line}. " +
@@ -643,11 +631,9 @@ class DeltaSharingRestClient(
         case r: RemoveFile => removeFiles.append(r)
         case m: Metadata => additionalMetadatas.append(m)
         case _ =>
-          logFirstKLines(
+          logUnexpectedResponse(
             lines,
-            s"getFiles(startingVersion:$startingVersion, endingVersion:$endingVersion)",
-            10,
-            target
+            s"getFiles(startingVersion:$startingVersion, endingVersion:$endingVersion)"
           )
           throw new IllegalStateException(
             s"Expecting add, remove, or metadata actions but got ${line}. " +
@@ -858,11 +844,9 @@ class DeltaSharingRestClient(
         case r: RemoveFile if !isVersionlessCDF => removeFiles.append(r)
         case m: Metadata if !isVersionlessCDF => additionalMetadatas.append(m)
         case _ =>
-          logFirstKLines(
+          logUnexpectedResponse(
             lines,
-            s"getCDFFiles(cdfOptions:$cdfOptions, isVersionlessCDF:$isVersionlessCDF)",
-            10,
-            target)
+            s"getCDFFiles(isVersionlessCDF:$isVersionlessCDF)")
           val expectedActions = if (isVersionlessCDF) {
             "file actions after the initial protocol and metadata"
           } else {
@@ -1016,8 +1000,8 @@ class DeltaSharingRestClient(
         |$expectedProtocol, $expectedMetadata.
         |Actual: version ${response.version},
         |${response.respondedFormat}, ${response.lines},$getDsQueryIdForLogging""".stripMargin
-      logError(s"Error while fetching next page files at url $targetUrl " +
-        s"with body(${JsonUtils.toJson(requestBody.orNull)}: $errorMsg)")
+      logError(s"Received inconsistent version/format/protocol/metadata on page $pageNumber: " +
+        s"${response.lines.size} response lines." + getDsQueryIdForLogging)
       throw new IllegalStateException(errorMsg)
     }
 
@@ -1501,12 +1485,9 @@ class DeltaSharingRestClient(
             }
           } catch {
             case e: org.apache.http.ConnectionClosedException =>
-              // The response body was truncated: the server closed the connection before the full
-              // response body was delivered. Log the tail we received for debugging.
-              // takeRight(3) is safe even if the lineBuffer is empty or has fewer than 3 lines.
-              val linesToLog = lineBuffer.takeRight(3).mkString("\n")
-              logError("Connection closed before the full response body was delivered. " +
-                "Last 3 lines:" + linesToLog)
+              logError("Connection closed before the full response body was delivered: " +
+                s"HTTP ${status.getStatusCode}, ${lineBuffer.size} complete lines." +
+                getDsQueryIdForLogging)
 
               // The status line are received before the body is read, so the status may already
               // be non-OK when the body truncates. If so, fall through to the UnexpectedHttpStatus
@@ -1739,7 +1720,7 @@ object DeltaSharingRestClient extends Logging {
       JsonUtils.fromJson[SingleAction](line).endStreamAction
     } catch {
       case NonFatal(_) =>
-        logError(s"Failed to parse last line in response as EndStreamAction:$line")
+        logError("Failed to parse last response line as EndStreamAction.")
         null
     }
   }
