@@ -15,14 +15,16 @@
  */
 package io.delta.sharing.client.auth
 
-import java.util.Base64
+import java.nio.charset.StandardCharsets
+import java.util.{ArrayList, Base64}
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.BaseJsonNode
-import org.apache.http.HttpEntity
+import org.apache.http.{HttpEntity, NameValuePair}
+import org.apache.http.client.entity.UrlEncodedFormEntity
 import org.apache.http.client.methods.{CloseableHttpResponse, HttpPost}
-import org.apache.http.entity.StringEntity
 import org.apache.http.impl.client.CloseableHttpClient
+import org.apache.http.message.BasicNameValuePair
 import org.apache.http.util.EntityUtils
 
 import io.delta.sharing.client.util.{JsonUtils, RetryUtils, UnexpectedHttpStatus}
@@ -51,9 +53,10 @@ private[client] class OAuthClient(httpClient:
     post.setHeader("authorization", s"Basic $credentials")
     post.setHeader("content-type", "application/x-www-form-urlencoded")
 
-    val scopeParam = scope.map(s => s"&scope=$s").getOrElse("")
-    val body = s"grant_type=client_credentials$scopeParam"
-    post.setEntity(new StringEntity(body))
+    val params = new ArrayList[NameValuePair]()
+    params.add(new BasicNameValuePair("grant_type", "client_credentials"))
+    scope.foreach(s => params.add(new BasicNameValuePair("scope", s)))
+    post.setEntity(new UrlEncodedFormEntity(params, StandardCharsets.UTF_8))
 
     // retries on temporary errors (connection error or 500, 429) from token endpoint
     RetryUtils.runWithExponentialBackoff(
