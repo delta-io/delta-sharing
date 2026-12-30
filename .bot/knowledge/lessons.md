@@ -1,10 +1,11 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-22 -->
+<!-- distilled-through: 2026-12-30 -->
 
 ## Scala client [lang=scala]
 - L-0006 (1×, #962): Never place a retry/backoff sleep inside a synchronized method or block: the thread holds the object monitor for the whole sleep (up to the max retry duration) and starves every other caller.
 - L-0007 (1×, #866): When exposing a profile field as a Spark option, name the option key to match the profile JSON deserializer's field name, or the supplied value is silently dropped.
+- L-0036 (1×, #1100): When raising an error about a delta-sharing encoded path, exclude the table-path and segment contents and drop any exception cause that quotes them, since the table path can embed the profile file location.
 
 ## Scala tests [phase=cover; lang=scala]
 - L-0008 (1×, #836 #837): Reserve the integrationTest tag for tests that genuinely need cloud credentials or real tables; the tag makes external contributors skip the test in pre-commit.
