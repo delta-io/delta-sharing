@@ -17,7 +17,7 @@ from contextlib import contextmanager
 import json
 import re
 from typing import Any, Dict
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 
@@ -43,6 +43,70 @@ from delta_sharing.rest_client import (
     retry_with_exponential_backoff,
 )
 from delta_sharing.tests.conftest import ENABLE_INTEGRATION, SKIP_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["schemas", "tables", "all", "metadata", "autoresolve", "version", "query", "changes"],
+)
+def test_identifiers_round_trip_through_prepared_request(rest_client, monkeypatch, operation):
+    share = "share#?+/%2F&= é"
+    schema = "schema#?+/%2F&= é"
+    name = "table#?+/%2F&= é"
+    table = Table(name=name, schema=schema, share=share)
+    token = "page+/?&=é"
+    timestamp = "2026-01-01T00:00:00+03:00"
+    captured = []
+
+    class RequestCaptured(Exception):
+        pass
+
+    def send(request, **kwargs):
+        captured.append(request)
+        raise RequestCaptured()
+
+    monkeypatch.setattr(rest_client._session, "send", send)
+    with pytest.raises(RequestCaptured):
+        if operation == "schemas":
+            rest_client.list_schemas(Share(share), page_token=token)
+        elif operation == "tables":
+            rest_client.list_tables(Schema(name=schema, share=share), page_token=token)
+        elif operation == "all":
+            rest_client.list_all_tables(Share(share), page_token=token)
+        elif operation == "metadata":
+            rest_client.query_table_metadata(table)
+        elif operation == "autoresolve":
+            rest_client.autoresolve_query_format(table)
+        elif operation == "version":
+            rest_client.query_table_version(table, starting_timestamp=timestamp)
+        elif operation == "query":
+            rest_client.list_files_in_table(table)
+        else:
+            rest_client.list_table_changes(table, CdfOptions(starting_timestamp=timestamp))
+
+    assert len(captured) == 1
+    sent = captured[0]
+    parsed = urlparse(sent.url)
+    prefix = urlparse(rest_client._profile.endpoint).path.rstrip("/")
+    segments = [unquote(segment) for segment in parsed.path[len(prefix) :].split("/")[1:]]
+    expected = ["shares", share]
+    if operation == "all":
+        expected += ["all-tables"]
+    else:
+        expected += ["schemas"]
+        if operation != "schemas":
+            expected += [schema, "tables"]
+            if operation != "tables":
+                expected += [name, "metadata" if operation == "autoresolve" else operation]
+    assert segments == expected
+    assert parsed.fragment == ""
+    assert sent.method == ("POST" if operation == "query" else "GET")
+    assert parse_qs(parsed.query) == (
+        {"pageToken": [token]}
+        if operation in ("schemas", "tables", "all")
+        else {"startingTimestamp": [timestamp]} if operation in ("version", "changes") else {}
+    )
+    assert (table.share, table.schema, table.name) == (share, schema, name)
 
 
 def test_retry(rest_client: DataSharingRestClient):
