@@ -60,7 +60,7 @@ class DeltaSharingProfile:
         if isinstance(profile, str):
             infile = fsspec.open(profile).open()
         elif isinstance(profile, Path):
-            infile = fsspec.open(profile.as_uri()).open()
+            infile = profile.open("rb")
         else:
             infile = profile
         try:

@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 import io
+from pathlib import Path
 
 import pytest
 
@@ -119,6 +120,36 @@ def test_share_profile(tmp_path):
         ValueError, match="'shareCredentialsVersion' in the profile is 100 which is too new."
     ):
         DeltaSharingProfile.read_from_file(io.StringIO(json))
+
+
+def test_share_profile_pathlib_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    json = """
+        {
+            "shareCredentialsVersion": 1,
+            "endpoint": "https://localhost/delta-sharing/",
+            "bearerToken": "token",
+            "expirationTime": "2021-11-12T00:12:29.0Z"
+        }
+        """
+    expected = DeltaSharingProfile(
+        1, "https://localhost/delta-sharing", "token", "2021-11-12T00:12:29.0Z"
+    )
+
+    profile_path = tmp_path / "test_profile.json"
+    profile_path.write_text(json)
+
+    nested_dir = tmp_path / "dir with space"
+    nested_dir.mkdir()
+    nested_profile_path = nested_dir / "my#profile.json"
+    nested_profile_path.write_text(json)
+
+    assert nested_profile_path.is_absolute()
+    assert DeltaSharingProfile.read_from_file(nested_profile_path) == expected
+
+    monkeypatch.chdir(tmp_path)
+
+    assert DeltaSharingProfile.read_from_file(Path("test_profile.json")) == expected
+    assert DeltaSharingProfile.read_from_file(Path("dir with space/my#profile.json")) == expected
 
 
 def test_share_profile_bearer(tmp_path):
