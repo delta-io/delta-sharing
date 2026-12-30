@@ -165,9 +165,9 @@ def test_list_view_changes(rest_client, response_format, empty, wrapper_metadata
     captured_headers = None
 
     @contextmanager
-    def get_internal(_target, **_kwargs):
+    def get_internal(_target, **kwargs):
         nonlocal captured_headers
-        captured_headers = rest_client._session.headers.copy()
+        captured_headers = kwargs["headers"]
         capabilities = f"ResponseFormat={response_format.upper()};VersionlessCDF=TRUE"
         yield {DataSharingRestClient.CAPABILITIES_HEADER: capabilities}, iter(lines)
 
@@ -229,7 +229,7 @@ def test_list_versioned_delta_changes_returns_raw_lines(rest_client, empty):
 
 @pytest.mark.parametrize("use_delta_format", [False, True])
 @pytest.mark.parametrize("retry", [False, True])
-def test_versionless_capability_is_advertised_on_all_requests(
+def test_versionless_capability_is_advertised_only_on_changes_requests(
     rest_client, monkeypatch, use_delta_format, retry
 ):
     if use_delta_format:
@@ -257,6 +257,9 @@ def test_versionless_capability_is_advertised_on_all_requests(
                     f"responseformat={response_format};versionlesscdf=true"
                 )
                 response._content = "\n".join(_view_cdf_lines(response_format)).encode()
+        elif urlparse(request.url).path.endswith(("/metadata", "/query")):
+            response.headers[DataSharingRestClient.DELTA_TABLE_VERSION_HEADER] = "1"
+            response._content = "\n".join(_view_cdf_lines("parquet", empty=True)).encode()
         else:
             response._content = b'{"items":[]}'
         return response
@@ -270,6 +273,8 @@ def test_versionless_capability_is_advertised_on_all_requests(
     for request in requests:
         capabilities = request.headers[DataSharingRestClient.CAPABILITIES_HEADER]
         assert capabilities.split(";").count("versionlesscdf=true") == 1
+        assert request.headers["Authorization"] == f"Bearer {rest_client._profile.bearer_token}"
+        assert request.headers["User-Agent"].startswith("Delta-Sharing-Python/")
         if use_delta_format:
             assert "responseformat=delta" in capabilities
             assert DataSharingRestClient.DELTA_CDF_READER_FEATURES in capabilities
@@ -279,8 +284,17 @@ def test_versionless_capability_is_advertised_on_all_requests(
         == session_capabilities
     )
 
+    assert "versionlesscdf" not in (session_capabilities or "")
     rest_client.list_shares()
-    assert requests[-1].headers[DataSharingRestClient.CAPABILITIES_HEADER] == session_capabilities
+    table = Table(name="view", share="share", schema="schema")
+    rest_client.query_table_metadata(table)
+    rest_client.list_files_in_table(table)
+    for request in requests[-3:]:
+        assert (
+            request.headers.get(DataSharingRestClient.CAPABILITIES_HEADER) == session_capabilities
+        )
+        assert request.headers["Authorization"] == f"Bearer {rest_client._profile.bearer_token}"
+        assert request.headers["User-Agent"].startswith("Delta-Sharing-Python/")
     assert (
         rest_client._session.headers.get(DataSharingRestClient.CAPABILITIES_HEADER)
         == session_capabilities
@@ -288,7 +302,7 @@ def test_versionless_capability_is_advertised_on_all_requests(
 
 
 @pytest.mark.parametrize("mode", ["auto", "snapshot", "cdf"])
-def test_format_headers_preserve_versionless_capability(rest_client, monkeypatch, mode):
+def test_format_headers_do_not_advertise_versionless_capability(rest_client, monkeypatch, mode):
     requests = []
 
     def send(request, **_kwargs):
@@ -317,8 +331,8 @@ def test_format_headers_preserve_versionless_capability(rest_client, monkeypatch
     rest_client.list_shares()
 
     header = DataSharingRestClient.CAPABILITIES_HEADER
-    assert requests[0].headers[header] == DataSharingRestClient.VERSIONLESS_CDF
-    assert requests[2].headers[header] == DataSharingRestClient.VERSIONLESS_CDF
+    assert header not in requests[0].headers
+    assert header not in requests[2].headers
     expected_format = (
         DataSharingRestClient.DELTA_AND_PARQUET_RESPONSE_FORMAT
         if mode == "auto"
@@ -329,11 +343,7 @@ def test_format_headers_preserve_versionless_capability(rest_client, monkeypatch
         if mode == "cdf"
         else DataSharingRestClient.DELTA_SNAPSHOT_READER_FEATURES
     )
-    assert requests[1].headers[header].split(";") == [
-        expected_format,
-        expected_features,
-        DataSharingRestClient.VERSIONLESS_CDF,
-    ]
+    assert requests[1].headers[header].split(";") == [expected_format, expected_features]
 
 
 @pytest.mark.parametrize("bound", ["starting", "ending"])
@@ -743,14 +753,10 @@ def test_autoresolve_query_format_capabilities(
             [
                 DataSharingRestClient.DELTA_AND_PARQUET_RESPONSE_FORMAT,
                 reader_features,
-                DataSharingRestClient.VERSIONLESS_CDF,
             ]
         )
     ]
-    assert (
-        client._session.headers[DataSharingRestClient.CAPABILITIES_HEADER]
-        == DataSharingRestClient.VERSIONLESS_CDF
-    )
+    assert DataSharingRestClient.CAPABILITIES_HEADER not in client._session.headers
 
 
 @pytest.mark.parametrize(
@@ -860,10 +866,7 @@ def test_autoresolve_query_format_restores_baseline_capabilities_after_failure(
             Table(name="table_name", share="share_name", schema="schema_name")
         )
 
-    assert (
-        failing_client._session.headers[DataSharingRestClient.CAPABILITIES_HEADER]
-        == DataSharingRestClient.VERSIONLESS_CDF
-    )
+    assert DataSharingRestClient.CAPABILITIES_HEADER not in failing_client._session.headers
 
 
 @pytest.mark.skipif(not ENABLE_INTEGRATION, reason=SKIP_MESSAGE)

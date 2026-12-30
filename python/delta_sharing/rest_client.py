@@ -182,11 +182,12 @@ class DataSharingRestClient:
             return DataSharingRestClient.DELTA_SNAPSHOT_READER_FEATURES
 
     def __set_capabilities_header(self, response_format=None, for_cdf=False):
-        capabilities = []
-        if response_format is not None:
-            capabilities.extend([response_format, self.__get_reader_features(for_cdf)])
-        capabilities.append(DataSharingRestClient.VERSIONLESS_CDF)
-        self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] = ";".join(capabilities)
+        if response_format is None:
+            self._session.headers.pop(DataSharingRestClient.CAPABILITIES_HEADER, None)
+        else:
+            self._session.headers[DataSharingRestClient.CAPABILITIES_HEADER] = ";".join(
+                [response_format, self.__get_reader_features(for_cdf)]
+            )
 
     def set_sharing_capabilities_header(self, for_cdf=False):
         self.__set_capabilities_header(
@@ -194,15 +195,20 @@ class DataSharingRestClient:
         )
 
     def remove_sharing_capabilities_header(self):
-        # Parquet view CDF also requires versionlesscdf=true when format preferences are cleared.
         self.__set_capabilities_header()
 
     def set_delta_format_header(self, for_cdf=False):
         self.__set_capabilities_header(DataSharingRestClient.DELTA_RESPONSE_FORMAT, for_cdf)
 
     def remove_delta_format_header(self):
-        # Parquet view CDF also requires versionlesscdf=true when format preferences are cleared.
         self.__set_capabilities_header()
+
+    def __request_capabilities_headers(self, *capabilities: str) -> Dict[str, str]:
+        session_capabilities = self._session.headers.get(DataSharingRestClient.CAPABILITIES_HEADER)
+        all_capabilities = ([session_capabilities] if session_capabilities else []) + list(
+            capabilities
+        )
+        return {DataSharingRestClient.CAPABILITIES_HEADER: ";".join(all_capabilities)}
 
     @staticmethod
     def _response_has_versionless_cdf(headers) -> bool:
@@ -492,7 +498,11 @@ class DataSharingRestClient:
             params.append(f"includeHistoricalMetadata={cdfOptions.include_historical_metadata}")
         query_str += "&".join(params)
 
-        with self._get_internal(query_str, return_headers=True) as (headers, lines):
+        with self._get_internal(
+            query_str,
+            return_headers=True,
+            headers=self.__request_capabilities_headers(DataSharingRestClient.VERSIONLESS_CDF),
+        ) as (headers, lines):
             has_table_version = DataSharingRestClient.DELTA_TABLE_VERSION_HEADER in headers
             is_versionless_cdf = self._response_has_versionless_cdf(headers)
             if is_versionless_cdf and has_table_version:
@@ -533,9 +543,14 @@ class DataSharingRestClient:
         target: str,
         data: Optional[Dict[str, Any]] = None,
         return_headers: bool = False,
+        headers: Optional[Dict[str, str]] = None,
     ):
         return self._request_internal(
-            request=self._session.get, return_headers=return_headers, target=target, params=data
+            request=self._session.get,
+            return_headers=return_headers,
+            target=target,
+            params=data,
+            headers=headers,
         )
 
     def _post_internal(
