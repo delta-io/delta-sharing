@@ -4,9 +4,11 @@ bot_login_prefix: oss-engineer-bot
 flow: bug-fix
 bot_loop_ceiling: 10
 max_replies_per_thread: 5
-bash_timeout: 900
+# The first test run in a job builds from cold caches.
+bash_timeout: 1800
 # Defense in depth, not an OS sandbox. Agent-authored tests can execute code.
 denied_subpaths:
+  - .git
   - .github
   - .bot
   - .claude
@@ -15,12 +17,9 @@ denied_subpaths:
   - RELEASE_NOTES.md
   - version.sbt
   - python/uv.lock
+# Every command goes through the trusted launcher (.github/scripts/bot-test.sh).
 bash_allowlist:
   - [bot-test]
-  - [git, diff, HEAD]
-  - [git, diff, --cached]
-  - [git, status]
-  - [git, log]
 pr_body_template: |-
   ## Summary
   {summary}
@@ -34,8 +33,8 @@ pr_body_template: |-
   ## Verification
   {test_plan}
 
-  Automated proposal. A maintainer must review and merge; integration tests
-  requiring cloud credentials are not provisioned to these bot jobs.
+  Automated proposal. A maintainer must review and merge. Verification lists the
+  tests the bot ran; CI on this PR runs the full matrix.
 author:
   env_tokens:
     issue_number: ISSUE_NUMBER
