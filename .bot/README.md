@@ -70,7 +70,8 @@ credentials on this exact worker, the integration is NOT end-to-end verified.
    Dependency access must follow the approved registry policy. If egress requires
    a mirror, have maintainers adapt the job-local registry configuration without
    putting mirror credentials in agent-visible environments.
-5. Create the `engineer-bot` issue/PR label. Protect workflow,
+5. Create the `engineer-bot` issue/PR label and the `review-bot` PR label
+   (fork PRs only, see Activation). Protect workflow,
    bot policy and release paths through code-owner review. Do not grant bots the
    ability to edit their own workflows. Maintainer authorization is checked via
    the live collaborator permission API (write/maintain/admin), not the broad
@@ -94,9 +95,18 @@ writer changing the workflow definition itself. Keep branch/runner protections.
    the completion of both review passes/judge when findings exist. Then perform
    a supervised posting run and a maintainer reply to verify follow-up separately.
    With the master on, every non-draft, same-repo PR is reviewed when it is
-   opened, reopened or marked ready, and re-reviewed on each push. Fork PRs are
-   skipped. No extra reviewer flag
-   is needed; the engineer and learning flags remain unchanged.
+   opened, reopened or marked ready, and re-reviewed on each push. No extra
+   reviewer flag is needed; the engineer and learning flags remain unchanged.
+
+   A fork PR is reviewed only when a person with write access starts it, in
+   one of two ways: by adding the `review-bot` label, or by pushing to a PR
+   that already has the label. Each review covers the commit that person
+   labelled or pushed. So a team member working from a fork adds the label
+   once and every later push of theirs is reviewed. A push by anyone else is
+   not reviewed: read the change, then remove the label and add it again.
+   The label on its own grants nothing; labels and pushes by an App, and
+   anything on a draft, are ignored.
+   Replies on a fork PR's review threads are not answered by the follow-up.
 3. Only after approving test execution/isolation, set `BOT_ENGINEER_ENABLED=true`.
    A maintainer labels a small non-sensitive issue `engineer-bot`, or dispatches
    **Engineer Bot** from main for an already-labelled issue. Label-event runs use
@@ -139,8 +149,13 @@ installation. The author uses a read-only token; after it finishes, a fresh toke
 can report the issue outcome. That token gets contents/PR write only when the
 author succeeded and publishing is attempted. Follow-up/learning need write access during their respective
 operations. Git push auth is per-process via `gh`, never a token in a remote URL.
-No workflow enables `secrets: inherit`, a privileged fork trigger, learning
-PR auto-merge, or automatic issue closure.
+No workflow enables `secrets: inherit`, learning PR auto-merge, or automatic
+issue closure. Fork PRs reach one secret-bearing job only, the labelled review
+above. It is started by `pull_request_target`, so the workflow comes from the
+PR's base branch and the scripts, prompts and bot configuration from the default
+branch. The PR's tree is checked out as plain files for the reviewer to read;
+nothing from it is installed, built or run. The engineer, both follow-ups and
+learning never run for a fork PR.
 
 ### Engineer follow-up write access — activation blocker
 
